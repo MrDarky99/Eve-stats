@@ -136,8 +136,53 @@ const NAV=[['overview','Overview'],['finance','Finance'],['hypernet','HyperNet']
 const TAX_TYPES=['transaction_tax','brokers_fee','industry_job_tax','planetary_import_tax','planetary_export_tax'];
 const EXPLORATION=/sleeper|talocan|ancient|ghost|overseer|intact|malfunctioning|wrecked|neural|jovian|sisters/i;
 const $=s=>document.querySelector(s),DAY=864e5;
+const timestampMs=value=>{const n=Number(value);return (typeof value==='number'||/^\d{10,13}$/.test(String(value??'')))&&Number.isFinite(n)?(n<1e12?n*1000:n):Date.parse(value)};
 const fmt=n=>Math.round(Number(n)||0).toLocaleString('en-US'),pct=n=>(n*100).toFixed(1)+'%',esc=s=>String(s??'').replace(/[&<>"]/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[x]));
-const store={get(k,d=null){try{return JSON.parse(localStorage.getItem('el:'+k))??d}catch{return d}},set(k,v){try{localStorage.setItem('el:'+k,JSON.stringify(v));return true}catch(e){try{showMsg('Browser storage is full, so some data could not be saved. Export a backup and remove old data.','bad')}catch{}return false}},del(k){localStorage.removeItem('el:'+k)}};
+const characterDataCache=Object.create(null);let characterDataDB=null;const characterDataPending=new Map();
+function characterDataRequest(mode,action,id,value){
+  return new Promise(resolve=>{
+    if(!characterDataDB)return resolve(false);
+    let tx,req;
+    try{tx=characterDataDB.transaction('characters',mode);const os=tx.objectStore('characters');req=action==='get'?os.get(id):action==='put'?os.put(value,id):os.delete(id);}
+    catch(e){return resolve(false)}
+    let result;
+    if(action==='get'){req.onsuccess=()=>{result=req.result};}
+    tx.oncomplete=()=>resolve(action==='get'?result: true);
+    tx.onerror=tx.onabort=()=>resolve(false);
+  });
+}
+async function hydrateCharacterData(){
+  try{
+    characterDataDB=await new Promise((resolve,reject)=>{
+      const req=indexedDB.open('eve-ledger-character-data',1);
+      req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('characters'))req.result.createObjectStore('characters')};
+      req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error||new Error('IndexedDB open failed'));
+    });
+    characterDataDB.onversionchange=()=>characterDataDB.close();
+  }catch(e){characterDataDB=null;console.warn('Character data will use local browser storage:',e); }
+  for(const id of ids()){
+    let value;
+    try{
+      const raw=localStorage.getItem('el:data:'+id);
+      if(raw!==null){value=JSON.parse(raw);if(characterDataDB&&await characterDataRequest('readwrite','put',id,value))localStorage.removeItem('el:data:'+id);}
+    }catch(e){console.warn('Could not read/migrate local character data for',id,e)}
+    if(value===undefined&&characterDataDB)value=await characterDataRequest('readonly','get',id);
+    if(value===false)throw new Error('Could not read saved IndexedDB data for character '+id+'. The original data has been left untouched.');
+    characterDataCache[id]=value||{};
+  }
+}
+async function flushCharacterData(id){
+  const value=characterDataCache[id]||{};
+  const pending=characterDataPending.get(id);if(pending){characterDataPending.delete(id);if(await pending)return true;}
+  if(characterDataDB){const ok=await characterDataRequest('readwrite','put',id,value);if(ok)return true;}
+  try{localStorage.setItem('el:data:'+id,JSON.stringify(value));return true}catch(e){return false}
+}
+const store={
+  get(k,d=null){if(k.startsWith('data:')&&Object.prototype.hasOwnProperty.call(characterDataCache,k.slice(5)))return characterDataCache[k.slice(5)]??d;try{return JSON.parse(localStorage.getItem('el:'+k))??d}catch{return d}},
+  set(k,v){if(k.startsWith('data:')){const id=k.slice(5);characterDataCache[id]=v;if(characterDataDB){const pending=characterDataRequest('readwrite','put',id,v);characterDataPending.set(id,pending);return true;}}
+    try{localStorage.setItem('el:'+k,JSON.stringify(v));return true}catch(e){try{showMsg('Browser storage is full, so some data could not be saved. Export a backup and free browser storage.','bad')}catch{}return false}},
+  del(k){if(k.startsWith('data:')){const id=k.slice(5);delete characterDataCache[id];try{localStorage.removeItem('el:'+k)}catch{}if(characterDataDB)characterDataRequest('readwrite','delete',id);return;}localStorage.removeItem('el:'+k)}
+};
 let selected='all',current='overview',range=30;
 function chars(){return store.get('chars',{})}function ids(){return Object.keys(chars())}function charIds(){return selected==='all'?ids():[selected]}function data(id){return store.get('data:'+id,{})}function name(id){return chars()[id]?.name||id}function allData(k){return charIds().flatMap(id=>data(id)[k]||[])}function showMsg(t,kind=''){const s=$('#status');s.style.display=t?'block':'none';s.className='notice '+kind;s.textContent=t||''}
 function navDraw(){ $('#nav').innerHTML=NAV.map(([id,label])=>`<button class="navbtn ${id===current?'active':''}" data-page="${id}">${label}</button>`).join(''); }
@@ -154,8 +199,55 @@ function cfg(){return store.get('cfg',{tax:4.5,broker:3})}
 function fmtMoney(n){return fmt(n)+' ISK'}
 function latest(id){const d=data(id);return d.syncAt||0}
 function priceMap(){return store.get('prices',{})}
-async function request(path,id=null,auth=true){let headers={};if(auth&&id)headers.Authorization='Bearer '+await token(id);let r=await fetch(ESI+path,{headers});if(!r.ok)throw Error('ESI '+r.status+' · '+path.split('?')[0]);return r.json()}
-async function paged(path,id,maxPages=100){let arr=[],p=1,total=1;do{let r=await fetch(ESI+path+(path.includes('?')?'&':'?')+'page='+p,{headers:{Authorization:'Bearer '+await token(id)}});if(!r.ok)throw Error('ESI '+r.status+' · '+path.split('?')[0]);total=+(r.headers.get('X-Pages')||1);arr.push(...await r.json());p++}while(p<=total&&p<=maxPages);return {rows:arr,pages:total,complete:p>total}}
+// Shared ESI request queue: limits concurrency across character sync and the contract finder.
+const ESI_MAX_CONCURRENCY=4,ESI_TIMEOUT_MS=20000;
+let esiActive=0,esiQueue=[],esiPauseUntil=0;
+const esiSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function esiRetryDelay(response,attempt){
+  const retry=response.headers.get('Retry-After');
+  let retryMs=retry?(Number.isFinite(+retry)?+retry*1000:Math.max(0,Date.parse(retry)-Date.now())):0;
+  const reset=+(response.headers.get('X-ESI-Error-Limit-Reset')||0);
+  if(response.status===420&&reset>0)retryMs=Math.max(retryMs,reset*1000);
+  return Math.max(retryMs,Math.min(30000,1000*Math.pow(2,attempt)));
+}
+async function runEsiTask(task){
+  esiActive++;
+  try{
+    for(let attempt=0;attempt<5;attempt++){
+      const pause=esiPauseUntil-Date.now();if(pause>0)await esiSleep(pause);
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),ESI_TIMEOUT_MS);
+      let response;
+      try{response=await fetch(task.url,{...task.options,signal:controller.signal});}
+      catch(error){
+        clearTimeout(timer);
+        if(attempt>=4)throw new Error(error.name==='AbortError'?'ESI request timed out after '+(ESI_TIMEOUT_MS/1000)+' seconds · '+task.label:'ESI network error · '+task.label+' · '+error.message);
+        await esiSleep(Math.min(30000,1000*Math.pow(2,attempt)));continue;
+      }
+      clearTimeout(timer);
+      if(response.ok)return response;
+      const retryable=[420,429,500,502,503,504].includes(response.status),delay=esiRetryDelay(response,attempt);
+      if(response.status===420||response.status===429)esiPauseUntil=Math.max(esiPauseUntil,Date.now()+delay);
+      if(retryable&&attempt<4){
+        try{await response.body?.cancel()}catch(e){}
+        await esiSleep(delay);continue;
+      }
+      throw new Error('ESI '+response.status+' · '+task.label);
+    }
+    throw new Error('ESI request failed after retries · '+task.label);
+  }finally{esiActive--;pumpEsiQueue()}
+}
+function pumpEsiQueue(){
+  while(esiActive<ESI_MAX_CONCURRENCY&&esiQueue.length){
+    const task=esiQueue.shift();
+    runEsiTask(task).then(task.resolve,task.reject);
+  }
+}
+function esiFetch(url,options={},label='ESI request'){
+  return new Promise((resolve,reject)=>{esiQueue.push({url,options,label,resolve,reject});pumpEsiQueue()});
+}
+window.eveEsiFetch=esiFetch;
+async function request(path,id=null,auth=true){let headers={};if(auth&&id)headers.Authorization='Bearer '+await token(id);let r=await esiFetch(ESI+path,{headers},path.split('?')[0]);return r.json()}
+async function paged(path,id,maxPages=100){let arr=[],p=1,total=1;do{let r=await esiFetch(ESI+path+(path.includes('?')?'&':'?')+'page='+p,{headers:{Authorization:'Bearer '+await token(id)}},path.split('?')[0]+' page '+p);total=+(r.headers.get('X-Pages')||1);arr.push(...await r.json());p++}while(p<=total&&p<=maxPages);return {rows:arr,pages:total,fetchedPages:p-1,complete:p>total}}
 function token(id){return new Promise(async(resolve,reject)=>{let c=chars()[id];if(!c)return reject(Error('Character not found'));if(Date.now()<c.exp)return resolve(c.access);try{const j=await exchange({grant_type:'refresh_token',refresh_token:c.refresh});resolve(chars()[id].access)}catch(e){reject(e)}})}
 function decodeJwtPayload(token){
   const part=String(token||'').split('.')[1];
@@ -211,26 +303,25 @@ async function handleOAuth(){
     history.replaceState(null,'',REDIRECT);
   }
 }
-async function resolveNames(typeIds,locIds=[]){let nm=store.get('names',{}),need=[...new Set([...typeIds,...locIds].filter(x=>x&& !nm[x]&&x<1e8))];for(let i=0;i<need.length;i+=500){try{let r=await fetch(ESI+'/universe/names/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(need.slice(i,i+500))});if(r.ok)(await r.json()).forEach(x=>nm[x.id]=x.name)}catch{}}for(let l of [...new Set(locIds)].filter(l=>l>1e12&&!nm[l])){try{nm[l]=(await request('/universe/structures/'+l+'/',null,false)).name}catch{nm[l]='Structure '+l}}nm={...names(),...nm};store.set('names',nm);return nm}
+async function resolveNames(typeIds,locIds=[]){let nm=store.get('names',{}),need=[...new Set([...typeIds,...locIds].filter(x=>x&& !nm[x]&&x<1e8))];for(let i=0;i<need.length;i+=500){try{let r=await esiFetch(ESI+'/universe/names/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(need.slice(i,i+500))},'universe names batch');if(r.ok)(await r.json()).forEach(x=>nm[x.id]=x.name)}catch{}}for(let l of [...new Set(locIds)].filter(l=>l>1e12&&!nm[l])){try{nm[l]=(await request('/universe/structures/'+l+'/',null,false)).name}catch{nm[l]='Structure '+l}}nm={...names(),...nm};store.set('names',nm);return nm}
 async function syncCharacter(id,options={}){if(!id)throw Error('No character selected');const old=data(id),result={...(old.status||{})};let failures=[];
-const update=async(label,fn)=>{result[label]={state:'loading',at:Date.now()};saveSectionStatus(id,result);try{let val=await fn();result[label]={state:'ok',at:Date.now()};return val}catch(e){result[label]={state:'failed',at:Date.now(),error:e.message};failures.push(label+': '+e.message);return undefined}};
+const update=async(label,fn)=>{result[label]={state:'loading',at:Date.now()};try{let val=await fn();if(val&&val.complete===false){const detail=val.fetchedPages?`Stopped after ${val.fetchedPages} of ${val.pages} pages; the previous complete dataset was retained where possible.`:'The endpoint returned an incomplete dataset.';result[label]={state:'partial',at:Date.now(),error:detail};failures.push(label+': '+detail)}else result[label]={state:'ok',at:Date.now()};return val}catch(e){result[label]={state:'failed',at:Date.now(),error:e.message};failures.push(label+': '+e.message);return undefined}};
 if(!options.quiet)showMsg('Syncing '+name(id)+'…','warn');
 let profileAt=old.profileAt||0,killmailAt=old.killmailAt||0;let tx=old.tx||{},jr=old.jr||{},assets=old.assets||[],orders=old.orders||[],jobs=old.jobs||[],mining=old.mining||[],kills=old.kills||[],skills=old.skills||null,standings=old.standings||null,planets=old.planets||[],wallet=old.wallet||0,loc=old.loc||{},ship=old.ship||{},prices=priceMap();
 
-await update('transactions',async()=>{const knownMax=Object.keys(tx).reduce((m,x)=>Math.max(m,+x||0),0);let from=null,loops=0;while(loops++<8){let path='/characters/'+id+'/wallet/transactions/'+(from?'?from_id='+from:'');let r=await request(path,id);if(!r.length)break;r.forEach(t=>tx[t.transaction_id]=[Date.parse(t.date),t.type_id,t.quantity,t.unit_price,+t.is_buy,t.location_id]);let min=Math.min(...r.map(t=>t.transaction_id));if(r.length<2500||min===from||(knownMax&&min<=knownMax))break;from=min}return tx});
-await update('wallet journal',async()=>{const knownMax=old.jrV===3?Object.keys(jr).reduce((m,x)=>Math.max(m,+x||0),0):0;let pageNo=1,total=1,count=0,caughtUp=false;do{let r=await fetch(ESI+'/characters/'+id+'/wallet/journal/?page='+pageNo,{headers:{Authorization:'Bearer '+await token(id)}});if(!r.ok)throw Error('ESI '+r.status+' · wallet/journal');total=+(r.headers.get('X-Pages')||1);let rows=await r.json();rows.forEach(j=>{jr[j.id]=[Date.parse(j.date),j.ref_type,j.amount,j.balance,j.id,j.context_id||0,j.context_id_type||'',j.first_party_id||0,j.second_party_id||0].concat(/^(flux|contract)/.test(j.ref_type)?[String(j.description||'').slice(0,160)]:[]);count++});if(knownMax&&rows.some(j=>j.id<=knownMax)){caughtUp=true;break;}pageNo++;}while(pageNo<=total&&pageNo<=100);return {count,complete:caughtUp||pageNo>total}});
+await update('transactions',async()=>{const knownMax=Object.keys(tx).reduce((m,x)=>Math.max(m,+x||0),0);let from=null,loops=0,complete=false;while(loops++<8){let path='/characters/'+id+'/wallet/transactions/'+(from?'?from_id='+from:'');let r=await request(path,id);if(!r.length){complete=true;break}r.forEach(t=>tx[t.transaction_id]=[Date.parse(t.date),t.type_id,t.quantity,t.unit_price,+t.is_buy,t.location_id]);let min=Math.min(...r.map(t=>t.transaction_id));if(r.length<2500){complete=true;break}if(knownMax&&min<=knownMax){complete=true;break}if(min===from)break;from=min}return {complete,pages:Math.min(loops,8)}});
+await update('wallet journal',async()=>{const knownMax=old.jrV===3?Object.keys(jr).reduce((m,x)=>Math.max(m,+x||0),0):0;let pageNo=1,total=1,count=0,caughtUp=false;do{let r=await esiFetch(ESI+'/characters/'+id+'/wallet/journal/?page='+pageNo,{headers:{Authorization:'Bearer '+await token(id)}},'wallet journal page '+pageNo);if(!r.ok)throw Error('ESI '+r.status+' · wallet/journal');total=+(r.headers.get('X-Pages')||1);let rows=await r.json();rows.forEach(j=>{jr[j.id]=[Date.parse(j.date),j.ref_type,j.amount,j.balance,j.id,j.context_id||0,j.context_id_type||'',j.first_party_id||0,j.second_party_id||0].concat(/^(flux|contract)/.test(j.ref_type)?[String(j.description||'').slice(0,160)]:[]);count++});if(knownMax&&rows.some(j=>j.id<=knownMax)){caughtUp=true;break;}pageNo++;}while(pageNo<=total&&pageNo<=100);return {count,complete:caughtUp||pageNo>total}});
 let aprev=old.aprev||null,shipLog=old.shipLog||[],shipBase=old.shipBase||0;
-await update('assets',async()=>{let pg=await paged('/characters/'+id+'/assets/',id,100);assets=pg.rows.map(a=>[a.type_id,a.quantity,a.location_id,+a.is_singleton,(prices[a.type_id]||0)*a.quantity]);
- if(pg.complete){const cur=pg.rows.filter(a=>a.item_id&&a.location_type!=='item'&&(a.is_singleton||(prices[a.type_id]||0)*a.quantity>=5e7)).map(a=>[a.item_id,a.type_id,a.location_id,(prices[a.type_id]||0)*a.quantity]);
-  if(aprev){const now=Date.now(),was=new Map(aprev.map(x=>[x[0],x])),is=new Set(cur.map(x=>x[0]));aprev.forEach(x=>{if(!is.has(x[0]))shipLog.push([now,x[0],x[1],0,x[3],x[2]])});cur.forEach(x=>{if(!was.has(x[0]))shipLog.push([now,x[0],x[1],1,x[3],x[2]])});shipLog=shipLog.slice(-800)}
-  if(!shipBase)shipBase=Date.now();aprev=cur}
- return pg});
+await update('assets',async()=>{let pg=await paged('/characters/'+id+'/assets/',id,100);if(!pg.complete)return pg;assets=pg.rows.map(a=>[a.type_id,a.quantity,a.location_id,+a.is_singleton,(prices[a.type_id]||0)*a.quantity]);
+ const cur=pg.rows.filter(a=>a.item_id&&a.location_type!=='item'&&(a.is_singleton||(prices[a.type_id]||0)*a.quantity>=5e7)).map(a=>[a.item_id,a.type_id,a.location_id,(prices[a.type_id]||0)*a.quantity]);
+ if(aprev){const now=Date.now(),was=new Map(aprev.map(x=>[x[0],x])),is=new Set(cur.map(x=>x[0]));aprev.forEach(x=>{if(!is.has(x[0]))shipLog.push([now,x[0],x[1],0,x[3],x[2]])});cur.forEach(x=>{if(!was.has(x[0]))shipLog.push([now,x[0],x[1],1,x[3],x[2]])});shipLog=shipLog.slice(-800)}
+ if(!shipBase)shipBase=Date.now();aprev=cur;return pg});
 await update('orders',async()=>{orders=await request('/characters/'+id+'/orders/',id);orders=orders.map(o=>[o.type_id,o.price,o.volume_remain,+!!o.is_buy_order,o.location_id,o.escrow||0,o.order_id,o.range]);return orders});
 await update('wallet',async()=>wallet=await request('/characters/'+id+'/wallet/',id));
 await update('location',async()=>{loc=await request('/characters/'+id+'/location/',id);return loc});
 await update('ship',async()=>{ship=await request('/characters/'+id+'/ship/',id);return ship});
 await update('industry jobs',async()=>{jobs=await request('/characters/'+id+'/industry/jobs/?include_completed=true',id);jobs=jobs.map(j=>[j.activity_id,j.status,j.cost||0,j.runs,j.product_type_id||j.blueprint_type_id,Date.parse(j.end_date),j.job_id]);return jobs});
-await update('mining',async()=>{let pg=await paged('/characters/'+id+'/mining/',id,100);mining=pg.rows.map(m=>[Date.parse(m.date),m.quantity,m.solar_system_id,m.type_id,m.quantity*(prices[m.type_id]||0)]);return pg});
+await update('mining',async()=>{let pg=await paged('/characters/'+id+'/mining/',id,100);if(!pg.complete)return pg;mining=pg.rows.map(m=>[Date.parse(m.date),m.quantity,m.solar_system_id,m.type_id,m.quantity*(prices[m.type_id]||0)]);return pg});
 await update('planets',async()=>{if(profileAt&&Date.now()-profileAt<7*DAY&&planets.length&&skills&&standings)return planets;planets=await request('/characters/'+id+'/planets/',id);profileAt=Date.now();return planets});
 await update('skills',async()=>{if(profileAt&&Date.now()-profileAt<7*DAY&&planets.length&&skills&&standings)return skills;skills=await request('/characters/'+id+'/skills/',id);profileAt=Date.now();return skills});
 await update('standings',async()=>{if(profileAt&&Date.now()-profileAt<7*DAY&&planets.length&&skills&&standings)return standings;standings=await request('/characters/'+id+'/standings/',id);profileAt=Date.now();return standings});
@@ -239,9 +330,10 @@ let idsToName=[...assets.map(a=>a[0]),...orders.map(o=>o[0]),...Object.values(tx
 await resolveNames(idsToName,idsToName);
 let av=assets.reduce((s,a)=>s+a[4],0),sell=orders.filter(o=>!o[3]).reduce((s,o)=>s+o[1]*o[2],0),escrow=orders.reduce((s,o)=>s+o[5],0);
 let nw=wallet+av+sell+escrow,hist=old.history||[];let today=new Date().toDateString();if(hist.length&&new Date(hist.at(-1)[0]).toDateString()===today)hist.pop();hist.push([Date.now(),nw]);
-store.set('data:'+id,{aprev,shipLog,shipBase,jrV:result['wallet journal']?.state==='ok'?3:(old.jrV||0),tx,jr,assets,av,orders,wallet,loc,ship,jobs,mining,planets,skills,standings,kills,history:hist,status:result,syncAt:Date.now(),priceCacheAt:Date.now(),profileAt,killmailAt});
-if(!options.quiet){showMsg(failures.length?('Sync partially completed: '+failures.join(' · ')):'Sync complete for '+name(id),failures.length?'warn':'good');populateSelect();render()}return {id,failures};}
-function saveSectionStatus(id,status){let d=data(id);d.status=status;store.set('data:'+id,d)}
+store.set('data:'+id,{aprev,shipLog,shipBase,jrV:result['wallet journal']?.state==='ok'?3:(old.jrV||0),tx,jr,assets,av,orders,wallet,loc,ship,jobs,mining,planets,skills,standings,kills,history:hist,status:result,syncAt:Date.now(),priceCacheAt:Date.now(),profileAt,killmailAt});const saved=await flushCharacterData(id);
+if(!saved)failures.push('Browser storage: the final character sync could not be saved. Some results may be lost; export a backup and free browser storage.');
+if(!options.quiet){showMsg(failures.length?('Sync partially completed: '+failures.join(' · ')):'Sync complete for '+name(id),failures.length?'warn':'good');populateSelect();render()}return {id,failures,saved};}
+
 async function refreshSharedMarketPrices(){
  const cached=priceMap(),stamp=store.get('priceCacheAt',0);
  if(Date.now()-stamp<60*60*1000&&Object.keys(cached).length)return;
@@ -254,12 +346,12 @@ async function syncAll(){
  $('#syncAll').disabled=true;$('#syncProgress').style.display='block';$('#progressBar').style.width='0%';
  await refreshSharedMarketPrices();
  let next=0,done=0,failed=[];
- const worker=async()=>{while(next<I.length){const index=next++,id=I[index];$('#progressText').textContent=`Syncing ${name(id)} · ${done+1}/${I.length} (3 at a time)`;try{const r=await syncCharacter(id,{quiet:true});if(r?.failures?.length)failed.push(name(id)+': '+r.failures.join(' · '));}catch(e){failed.push(name(id)+': '+e.message)}done++;$('#progressBar').style.width=(done/I.length*100)+'%';$('#progressText').textContent=`Finished ${name(id)} · ${done}/${I.length}`;}};
- try{await Promise.all(Array.from({length:Math.min(3,I.length)},worker));}
+ const worker=async()=>{while(next<I.length){const index=next++,id=I[index];$('#progressText').textContent=`Syncing ${name(id)} · ${done+1}/${I.length} (2 at a time)`;try{const r=await syncCharacter(id,{quiet:true});if(r?.failures?.length)failed.push(name(id)+': '+r.failures.join(' · '));}catch(e){failed.push(name(id)+': '+e.message)}done++;$('#progressBar').style.width=(done/I.length*100)+'%';$('#progressText').textContent=`Finished ${name(id)} · ${done}/${I.length}`;}};
+ try{await Promise.all(Array.from({length:Math.min(2,I.length)},worker));}
  finally{$('#syncProgress').style.display='none';$('#syncAll').disabled=false;}
  populateSelect();render();showMsg(failed.length?'Sync finished with some errors: '+failed.join(' · '):'All characters synced. ',failed.length?'warn':'good');
 }
-async function syncSelected(){if(selected==='all')return syncAll();$('#syncAll').disabled=true;$('#syncProgress').style.display='block';$('#progressText').textContent='Refreshing shared market prices…';try{await refreshSharedMarketPrices();$('#progressText').textContent='Syncing '+name(selected);await syncCharacter(selected,{quiet:true});render();}catch(e){showMsg(e.message,'bad')}finally{$('#syncProgress').style.display='none';$('#syncAll').disabled=false;}}
+async function syncSelected(){if(selected==='all')return syncAll();$('#syncAll').disabled=true;$('#syncProgress').style.display='block';$('#progressText').textContent='Refreshing shared market prices…';try{await refreshSharedMarketPrices();$('#progressText').textContent='Syncing '+name(selected);const r=await syncCharacter(selected,{quiet:true});render();showMsg(r.failures.length?'Sync partially completed: '+r.failures.join(' · '):'Sync complete for '+name(selected),r.failures.length?'warn':'good');}catch(e){showMsg(e.message,'bad')}finally{$('#syncProgress').style.display='none';$('#syncAll').disabled=false;}}
 function sumJournal(entries,types,days){let cutoff=Date.now()-days*DAY;return entries.filter(x=>x[0]>=cutoff&&types.includes(x[1])).reduce((s,x)=>s+x[2],0)}
 function journals(){return charIds().flatMap(id=>Object.values(data(id).jr||{}))}
 function transactions(){return charIds().flatMap(id=>Object.values(data(id).tx||{}))}
@@ -268,15 +360,15 @@ function orders(){return charIds().flatMap(id=>data(id).orders||[])}
 function jobs(){return charIds().flatMap(id=>data(id).jobs||[])}
 function mining(){return charIds().flatMap(id=>data(id).mining||[])}
 function kills(){return charIds().flatMap(id=>data(id).kills||[])}
-function fifo(){let tx=transactions().sort((a,b)=>a[0]-b[0]),map={};for(let x of tx){let it=map[x[1]]??={id:x[1],lots:[],sold:0,cost:0,rev:0,unmatched:0,buyq:0,sellq:0};if(x[4]){it.lots.push({q:x[2],p:x[3],d:x[0]});it.buyq+=x[2]}else{it.sellq+=x[2];let n=x[2];while(n>0&&it.lots.length){let l=it.lots[0],u=Math.min(n,l.q);it.cost+=u*l.p;it.rev+=u*x[3];it.sold+=u;l.q-=u;n-=u;if(!l.q)it.lots.shift()}it.unmatched+=n}}return Object.values(map).map(i=>{let c=cfg(),fee=(c.tax+c.broker)/100;i.profit=i.rev*(1-fee)-i.cost*(1+c.broker/100);i.margin=i.cost?i.profit/i.cost:0;i.stock=i.lots.reduce((s,l)=>s+l.q*l.p,0);i.stockq=i.lots.reduce((s,l)=>s+l.q,0);i.old=i.lots[0]?.d;return i})}
+function fifo(){const combined={};for(const charId of charIds()){const tx=Object.values(data(charId).tx||{}).sort((a,b)=>a[0]-b[0]),perChar={};for(let x of tx){let it=perChar[x[1]]??={id:x[1],lots:[],sold:0,cost:0,rev:0,unmatched:0,buyq:0,sellq:0};if(x[4]){it.lots.push({q:x[2],p:x[3],d:x[0]});it.buyq+=x[2]}else{it.sellq+=x[2];let n=x[2];while(n>0&&it.lots.length){let l=it.lots[0],u=Math.min(n,l.q);it.cost+=u*l.p;it.rev+=u*x[3];it.sold+=u;l.q-=u;n-=u;if(!l.q)it.lots.shift()}it.unmatched+=n}}for(const it of Object.values(perChar)){let out=combined[it.id]??={id:it.id,sold:0,cost:0,rev:0,unmatched:0,buyq:0,sellq:0,stock:0,stockq:0,old:0};out.sold+=it.sold;out.cost+=it.cost;out.rev+=it.rev;out.unmatched+=it.unmatched;out.buyq+=it.buyq;out.sellq+=it.sellq;out.stock+=it.lots.reduce((sum,l)=>sum+l.q*l.p,0);out.stockq+=it.lots.reduce((sum,l)=>sum+l.q,0);out.old=out.old?Math.min(out.old,it.lots[0]?.d||out.old):(it.lots[0]?.d||0)}}return Object.values(combined).map(i=>{let c=cfg(),fee=(c.tax+c.broker)/100;i.profit=i.rev*(1-fee)-i.cost*(1+c.broker/100);i.margin=i.cost?i.profit/i.cost:0;return i})}
 function names(){return store.get('names',{})}
 function card(label,value,sub=''){return `<div class="card"><div class="muted">${label}</div><div class="metric">${value}</div>${sub?`<div class="tiny">${sub}</div>`:''}</div>`}
 function table(headers,rows){if(!rows.length)return '<div class="empty">No data available yet. Sync a character to populate this section.</div>';return `<div class="tablewrap"><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>'<tr>'+r.map(v=>`<td>${v}</td>`).join('')+'</tr>').join('')}</tbody></table></div>`}
-function historySeries(){let per=charIds().map(id=>data(id).history||[]),dates=[...new Set(per.flat().map(p=>new Date(p[0]).toLocaleDateString()))];return dates.map(date=>{let t=new Date(date).getTime();return per.reduce((s,h)=>{let p=h.filter(x=>new Date(x[0]).toLocaleDateString()===date).at(-1);return s+(p?p[1]:0)},0)})}
+function historySeries(){let per=charIds().map(id=>data(id).history||[]),dayKey=ts=>{const d=new Date(ts);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')},dates=[...new Set(per.flat().map(p=>dayKey(p[0])))].sort();return dates.map(date=>per.reduce((sum,h)=>{let p=null;for(const x of h)if(dayKey(x[0])===date&&(!p||x[0]>p[0]))p=x;return sum+(p?p[1]:0)},0))}
 function drawChart(){let cv=$('#wealthChart'),ctx=cv.getContext('2d'),w=cv.clientWidth,h=cv.clientHeight;cv.width=w*devicePixelRatio;cv.height=h*devicePixelRatio;ctx.scale(devicePixelRatio,devicePixelRatio);ctx.clearRect(0,0,w,h);let vals=historySeries();if(vals.length<2){ctx.fillStyle='#91a0b0';ctx.font='13px system-ui';ctx.fillText('Sync on different days to build a wealth history chart.',14,28);return}let lo=Math.min(...vals),hi=Math.max(...vals);ctx.strokeStyle='#d6a64a';ctx.lineWidth=2;ctx.beginPath();vals.forEach((v,i)=>{let x=12+i*(w-24)/(vals.length-1),y=h-15-(v-lo)/((hi-lo)||1)*(h-35);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke()}
-function renderOverview(){let ds=charIds().map(data),wallet=ds.reduce((s,d)=>s+(d.wallet||0),0),asset=ds.reduce((s,d)=>s+(d.av||0),0),sell=ds.reduce((s,d)=>s+(d.orders||[]).filter(o=>!o[3]).reduce((a,o)=>a+o[1]*o[2],0),0),escrowTotal=ds.reduce((s,d)=>s+(d.orders||[]).reduce((a,o)=>a+o[5],0),0),nw=wallet+asset+sell+escrowTotal;let income=journals().filter(x=>x[0]>Date.now()-30*DAY&&x[2]>0&&!['market_transaction','player_trading','market_escrow'].includes(x[1])).reduce((s,x)=>s+x[2],0);$('#overviewCards').innerHTML=[card('Estimated total wealth',fmtMoney(nw),'Wallet + estimated assets + listed sell orders + escrow'),card('Wallet ISK',fmtMoney(wallet)),card('Estimated assets',fmtMoney(asset)),card('Sell orders + escrow',fmtMoney(sell+escrowTotal)),card('Recorded non-market inflows · 30d',fmtMoney(income),'Journal totals; classification is approximate'),card('Characters connected',ids().length)].join('');$('#characterTable').innerHTML=table(['Character','Wallet','Assets (est.)','Sell orders','Last sync','Status'],charIds().map(id=>{let d=data(id);return [esc(name(id)),fmtMoney(d.wallet||0),fmtMoney(d.av||0),fmtMoney((d.orders||[]).filter(o=>!o[3]).reduce((s,o)=>s+o[1]*o[2],0)),d.syncAt?new Date(d.syncAt).toLocaleString():'–',Object.values(d.status||{}).some(x=>x.state==='failed')?'Partial':'–']}));$('#health').innerHTML=table(['Character','Section','State','Updated / error'],charIds().flatMap(id=>Object.entries(data(id).status||{}).map(([k,v])=>[esc(name(id)),k,v.state,new Date(v.at||0).toLocaleString()+(v.error?' · '+esc(v.error):'')])));let last=Math.max(...charIds().map(id=>latest(id)),0);$('#lastSync').textContent=last?new Date(last).toLocaleString():'No data yet';drawChart()}
+function renderOverview(){let ds=charIds().map(data),wallet=ds.reduce((s,d)=>s+(d.wallet||0),0),asset=ds.reduce((s,d)=>s+(d.av||0),0),sell=ds.reduce((s,d)=>s+(d.orders||[]).filter(o=>!o[3]).reduce((a,o)=>a+o[1]*o[2],0),0),escrowTotal=ds.reduce((s,d)=>s+(d.orders||[]).reduce((a,o)=>a+o[5],0),0),nw=wallet+asset+sell+escrowTotal;let income=journals().filter(x=>x[0]>Date.now()-30*DAY&&x[2]>0&&!['market_transaction','player_trading','market_escrow'].includes(x[1])).reduce((s,x)=>s+x[2],0);$('#overviewCards').innerHTML=[card('Estimated total wealth',fmtMoney(nw),'Wallet + estimated assets + listed sell orders + escrow'),card('Wallet ISK',fmtMoney(wallet)),card('Estimated assets',fmtMoney(asset)),card('Sell orders + escrow',fmtMoney(sell+escrowTotal)),card('Recorded non-market inflows · 30d',fmtMoney(income),'Journal totals; classification is approximate'),card('Characters connected',ids().length)].join('');$('#characterTable').innerHTML=table(['Character','Wallet','Assets (est.)','Sell orders','Last sync','Status'],charIds().map(id=>{let d=data(id);return [esc(name(id)),fmtMoney(d.wallet||0),fmtMoney(d.av||0),fmtMoney((d.orders||[]).filter(o=>!o[3]).reduce((s,o)=>s+o[1]*o[2],0)),d.syncAt?new Date(d.syncAt).toLocaleString():'–',Object.values(d.status||{}).some(x=>x.state==='failed'||x.state==='partial')?'Partial':'–']}));$('#health').innerHTML=table(['Character','Section','State','Updated / error'],charIds().flatMap(id=>Object.entries(data(id).status||{}).map(([k,v])=>[esc(name(id)),k,v.state,new Date(v.at||0).toLocaleString()+(v.error?' · '+esc(v.error):'')])));let last=Math.max(...charIds().map(id=>latest(id)),0);$('#lastSync').textContent=last?new Date(last).toLocaleString():'No data yet';drawChart()}
 function renderFinance(){let J=journals(),cut=Date.now()-range*DAY,rows=J.filter(x=>x[0]>=cut),inflow=rows.filter(x=>x[2]>0).reduce((s,x)=>s+x[2],0),out=rows.filter(x=>x[2]<0).reduce((s,x)=>s-x[2],0),net=inflow-out;$('#financeCards').innerHTML=[card('Recorded inflows',fmtMoney(inflow)),card('Recorded outflows',fmtMoney(out)),card('Net journal flow',fmtMoney(net)),card('Window',range+' days')].join('');let cats={};rows.forEach(x=>cats[x[1]]=(cats[x[1]]||0)+x[2]);$('#incomeTable').innerHTML=table(['Journal category','Net ISK'],Object.entries(cats).sort((a,b)=>b[1]-a[1]).map(([k,v])=>[esc(k),fmtMoney(v)]));let tax=TAX_TYPES.map(t=>[t,fmtMoney(rows.filter(x=>x[1]===t).reduce((s,x)=>s-x[2],0))]);$('#taxTable').innerHTML=table(['Fee / tax type','Recorded cost'],tax)}
-function renderTrading(){let L=fifo(),matched=L.filter(x=>x.sold>0),profit=matched.reduce((s,x)=>s+x.profit,0),cost=matched.reduce((s,x)=>s+x.cost,0),stock=L.reduce((s,x)=>s+x.stock,0),unmatched=L.reduce((s,x)=>s+x.unmatched,0);$('#tradeCards').innerHTML=[card('Estimated realized profit',fmtMoney(profit),`Matched FIFO lots · fees estimated at settings rates`),card('Return on cost',cost?pct(profit/cost):'–'),card('Unmatched sell quantity',fmt(unmatched),'Sales with no matched recorded buy lot'),card('Remaining buy-lot cost',fmtMoney(stock),'Cost basis estimate; does not reconcile transfers/consumption')].join('');$('#tradeTable').innerHTML=table(['Item','Sold qty','Matched cost','Net revenue','Profit (est.)','Margin','Unmatched qty'],L.sort((a,b)=>b.profit-a.profit).slice(0,100).map(i=>[esc(names()[i.id]||i.id),fmt(i.sold),fmtMoney(i.cost),fmtMoney(i.rev),fmtMoney(i.profit),pct(i.margin),fmt(i.unmatched)]));$('#orderTable').innerHTML=table(['Item','Type','Price','Remaining','Location','Escrow'],orders().map(o=>[esc(names()[o[0]]||o[0]),o[3]?'Buy':'Sell',fmtMoney(o[1]),fmt(o[2]),esc(names()[o[4]]||o[4]),fmtMoney(o[5])]))}
+function renderTrading(){let L=fifo(),matched=L.filter(x=>x.sold>0),profit=matched.reduce((s,x)=>s+x.profit,0),cost=matched.reduce((s,x)=>s+x.cost,0),stock=L.reduce((s,x)=>s+x.stock,0),unmatched=L.reduce((s,x)=>s+x.unmatched,0);$('#tradeCards').innerHTML=[card('Estimated realized profit',fmtMoney(profit),`FIFO matched separately per character · fees estimated at settings rates`),card('Return on cost',cost?pct(profit/cost):'–'),card('Unmatched sell quantity',fmt(unmatched),'Sales with no matched recorded buy lot'),card('Remaining buy-lot cost',fmtMoney(stock),'Cost basis estimate; does not reconcile transfers/consumption')].join('');$('#tradeTable').innerHTML=table(['Item','Sold qty','Matched cost','Net revenue','Profit (est.)','Margin','Unmatched qty'],L.sort((a,b)=>b.profit-a.profit).slice(0,100).map(i=>[esc(names()[i.id]||i.id),fmt(i.sold),fmtMoney(i.cost),fmtMoney(i.rev),fmtMoney(i.profit),pct(i.margin),fmt(i.unmatched)]));$('#orderTable').innerHTML=table(['Item','Type','Price','Remaining','Location','Escrow'],orders().map(o=>[esc(names()[o[0]]||o[0]),o[3]?'Buy':'Sell',fmtMoney(o[1]),fmt(o[2]),esc(names()[o[4]]||o[4]),fmtMoney(o[5])]))}
 function svgChart(pts,o={}){
  const W=640,H=170,L=6,Rr=6,Tp=22,B=18,title=esc(o.title||'');
  if(!pts||pts.length<2)return '<div class="card" style="margin:8px 0"><div class="muted">'+title+'</div><div class="empty">Not enough data yet for a chart.</div></div>';
@@ -493,15 +585,17 @@ function parseOrders(bytes,opts,decompress,report){
       if(!regions.has(reg))continue;
       const t=+f[ix.type_id];
       if(want&&!want.has(t))continue;
-      const b=books[reg],side=/^(true|1)$/i.test(f[ix.is_buy_order])?1:0,pair=b[t]||(b[t]=[[],[]]),lv=pair[side];
-      lv.push([+f[ix.price],+f[ix.volume_remain]]);
-      if(lv.length>TRIM){lv.sort(side?(a,c)=>c[0]-a[0]:(a,c)=>a[0]-c[0]);lv.length=LV;} // keeps memory bounded when every type is kept
+      const price=+f[ix.price],volume=+f[ix.volume_remain];
+      if(!(price>0)||!(volume>0)||!Number.isFinite(price)||!Number.isFinite(volume))continue;
+      const b=books[reg],side=/^(true|1)$/i.test(f[ix.is_buy_order])?1:0,pair=b[t]||(b[t]=[new Map(),new Map()]),lv=pair[side];
+      lv.set(price,(lv.get(price)||0)+volume);
+      if(lv.size>TRIM){const keys=[...lv.keys()].sort(side?(a,c)=>c-a:(a,c)=>a-c);for(const k of keys.slice(LV))lv.delete(k);} // aggregate every order at a price; retain best price levels
       kept++;
       if(ix.http_last_modified!==undefined&&!snap[reg]&&f[ix.http_last_modified])snap[reg]=f[ix.http_last_modified];
     }
   }
   if(!ix)throw new Error('The snapshot file was empty.');
-  for(const reg of regions)for(const t in books[reg]){const [s,bu]=books[reg][t];s.sort((a,b)=>a[0]-b[0]);bu.sort((a,b)=>b[0]-a[0]);if(s.length>LV)s.length=LV;if(bu.length>LV)bu.length=LV}
+  for(const reg of regions)for(const t in books[reg]){const [s,bu]=books[reg][t];books[reg][t]=[[...s].map(([price,volume])=>[price,volume]).sort((a,b)=>a[0]-b[0]).slice(0,LV),[...bu].map(([price,volume])=>[price,volume]).sort((a,b)=>b[0]-a[0]).slice(0,LV)]}
   return {books,snap,stats:{scanned,kept,csvBytes:n,ms:Date.now()-t0}};
 }
 /*PARSER_END*/
@@ -575,9 +669,12 @@ function liveAll(){
       setMarketBar(0);const d=await downloadSnapshot(await discoverSnapshot()),opts={regions:HUB_REGIONS,types:null};
       let res;
       try{res=await parseInWorker(d.bytes,opts)}
-      catch(e){note('Background worker unavailable ('+e.message+'). Parsing on the main thread; the page may freeze for a while…');const fn=await loadBz2Main();await new Promise(r=>setTimeout(r,50));res=parseOrders(d.bytes,opts,fn,note)}
+      catch(e){note('Background market parser unavailable ('+e.message+'). The large snapshot was not decompressed on the main thread to avoid freezing this device. Open the site in a browser with Web Worker support or rerun the GitHub data build.');throw new Error('Background market parser unavailable; use the published market files or retry in Chrome.')}
       snapDl=null;
-      for(const r of HUB_REGIONS){const m={t:Date.now(),region:r,updated:new Date().toISOString(),snapshot:res.snap[r]||null,source:'everef-market-orders (browser)',complete:true,books:res.books[r]};out[r]=m;sdeCachePut('everefBooks:'+r,m).catch(()=>{})}
+      if(!res.stats||res.stats.scanned<200000)throw new Error('The downloaded market snapshot looks incomplete; no market cache was saved.');
+      const jitaStamp=timestampMs(res.snap[HUB_REGIONS[0]]);
+      if(!Number.isFinite(jitaStamp)||Date.now()-jitaStamp>3*3600*1000||jitaStamp>Date.now()+3600*1000)throw new Error('The market snapshot has a missing or stale timestamp; no market cache was saved.');
+      for(const r of HUB_REGIONS){if(!Object.keys(res.books[r]||{}).length)throw new Error('The market snapshot contains no orders for hub region '+r+'; no market cache was saved.');const m={t:Date.now(),region:r,updated:new Date().toISOString(),snapshot:res.snap[r]||null,source:'everef-market-orders (browser)',complete:true,order_count:Object.values(res.books[r]).reduce((n,sides)=>n+sides[0].length+sides[1].length,0),type_count:Object.keys(res.books[r]).length,books:res.books[r]};out[r]=m;sdeCachePut('everefBooks:'+r,m).catch(()=>{})}
       return out;
     })();
     livePending.catch(()=>{livePending=null});
@@ -636,7 +733,8 @@ function marketFor(region){
       else{const m=await r.json();
         if(!m||!m.books)why=`${file} has no books`;
         else if(!m.complete)why=`${file} is from an older build (not every item type)`;
-        else if(!(Date.now()-Date.parse(m.updated)<=PUB_MAX_AGE))why=`${file} is more than 6 hours old`;
+        else if(!(Date.now()-Date.parse(m.updated)>=0&&Date.now()-Date.parse(m.updated)<=PUB_MAX_AGE))why=`${file} is more than 6 hours old`;
+        else if(!Number.isFinite(timestampMs(m.snapshot))||Date.now()-timestampMs(m.snapshot)>3*3600*1000||timestampMs(m.snapshot)>Date.now()+3600*1000)why=`${file} has a missing or stale market snapshot timestamp`;
         else return m;}
     }catch(e){why=e.message}
     note('Published market data not usable ('+why+'). Loading EVE Ref snapshot in your browser instead…');
@@ -694,7 +792,7 @@ function calcAutoPlan(){
    let covered=Math.min(qty,depth.units||0),uncovered=Math.max(0,qty-covered);
    let visibleAsk=+q.sell||0;
    let cost=(depth.cost||0)+uncovered*visibleAsk;
-   return {id:m.typeID,name:sdeTypes[m.typeID]||('Type '+m.typeID),qty,price:qty?cost/qty:0,cost,covered,uncovered,depth,missingPrice:!visibleAsk&&!covered};
+   return {id:m.typeID,name:sdeTypes[m.typeID]||('Type '+m.typeID),qty,price:qty?cost/qty:0,cost,covered,uncovered,depth,missingPrice:uncovered>0&&!visibleAsk};
  });
  let matcost=materials.reduce((a,x)=>a+x.cost,0),product=plannerRecipe.product;
  let output=product.quantity*runs,quote=plannerQuotes[product.typeID]||{},manual=+$('#planSell').value||0;
@@ -710,7 +808,7 @@ function calcAutoPlan(){
  let net=gross-fees-matcost-job-bpcCost,perh=baseTime?net/baseTime:0;
  let cashMaterials=materials.reduce((a,x)=>a+x.cost,0);
  let warnings=[];
- if(materials.some(x=>x.missingPrice))warnings.push('Some materials have no visible sell orders. Material cost and profit are incomplete.');
+ if(materials.some(x=>x.missingPrice))warnings.push('Some required material units have no visible sell-order price. The material cost and profit are incomplete; do not treat this estimate as executable.');
  if(materials.some(x=>x.uncovered>0&&!x.missingPrice))warnings.push('Some material requirements exceed visible sell-order depth; uncovered quantities use the best visible ask as a fallback estimate.');
  if(sellDepth.remaining>0&&manual<=0)warnings.push('Visible product buy-order depth does not cover the full output. Immediate-sale proceeds include only available buy-order volume.');
  if(!quote.buy&&manual<=0)warnings.push('No product buy order found. Enter a manual sell-order price to model a patient sale.');
@@ -767,10 +865,11 @@ async function loadPublished(region=10000002){
   try{
     const [cr,mr]=await Promise.all([fetch('data/contracts.json',{cache:'no-cache'}),fetch(marketFile,{cache:'no-cache'}).catch(()=>null)]);
     if(!cr.ok){publishedWhy=`no published data found (data/contracts.json gave HTTP ${cr.status}); open the site from your GitHub Pages address and make sure the build has run`;return null}
-    const c=await cr.json(),age=Date.now()-Date.parse(c.updated);
-    if(!c.updated||!(age<=6*3600*1000)){publishedWhy=`published data is ${c.updated?Math.round(age/36e5)+' hours':'of unknown age'} old (limit is 6 hours); run the build workflow`;return null}
+    const c=await cr.json(),age=Date.now()-Date.parse(c.updated),scrapeAt=timestampMs(c.scrape_end),scrapeAge=Date.now()-scrapeAt;
+    if(!c.updated||!(age>=0&&age<=6*3600*1000)){publishedWhy=`published build data is ${c.updated?Math.round(age/36e5)+' hours':'of unknown age'} old (limit is 6 hours); run the build workflow`;return null}
+    if(!Number.isFinite(scrapeAt)||scrapeAge<0||scrapeAge>24*3600*1000){publishedWhy=`public contract source snapshot is missing a valid scrape time or is more than 24 hours old; run the build workflow`;return null}
     let m=null;try{if(mr&&mr.ok)m=await mr.json()}catch(e){}
-    if(m&&!(m.complete&&Date.now()-Date.parse(m.updated)<=6*3600*1000))m=null; // old/partial file: fall back to the browser-side EVE Ref snapshot
+    if(m&&!(m.complete&&Date.now()-Date.parse(m.updated)>=0&&Date.now()-Date.parse(m.updated)<=6*3600*1000&&Number.isFinite(timestampMs(m.snapshot))&&Date.now()-timestampMs(m.snapshot)<=3*3600*1000&&timestampMs(m.snapshot)<=Date.now()+3600*1000))m=null; // old/partial file: fall back to the browser-side EVE Ref snapshot
     publishedWhy=(m&&m.books)?'':`no published prices for this market yet (${marketFile} is missing); run the build workflow`;
     // No published book for this hub: keep the published contracts, the scan then falls back to live market data.
     return {c,m:m&&m.books?m:{region:0,books:{},updated:c.updated}};
@@ -825,25 +924,25 @@ async function runOpportunityScan(){
     const fill=(lv,n)=>{let left=n,cost=0;for(const [p,v] of lv){if(left<=0)break;const k=Math.min(left,v);cost+=k*p;left-=k}return {units:n-left,cost,left}};
     const results=[];
     for(const x of cand){
-      let mat=0,rev=0,fees=0,job=0,hours=0,unpriced=0,runs=0,units=0;const rows=[];
+      let mat=0,rev=0,fees=0,job=0,hours=0,unpriced=0,runs=0,units=0,partialOutput=0;const rows=[];
       for(const l of x.lines){
         const name=sdeTypes[l.m.type_id]||('Type '+l.m.type_id),pb=books.get(l.prod.typeID);
-        let lm=0,bad=!pb;
-        const mats=[];for(const m of l.act.materials||[]){const bk=books.get(m.typeID);if(!bk||!bk.sell.length){bad=true;break}const q=need(m,l.R,l.me),f=fill(bk.sell,q),c=f.cost+f.left*bk.sell[0][0];lm+=c;mats.push({id:m.typeID,name:sdeTypes[m.typeID]||('Type '+m.typeID),qty:q,cost:c,price:q?c/q:0})}
+        let lm=0,bad=!pb||!pb.buy.length;
+        const mats=[];for(const m of l.act.materials||[]){const bk=books.get(m.typeID);if(!bk||!bk.sell.length){bad=true;break}const q=need(m,l.R,l.me),f=fill(bk.sell,q);if(f.left>0){bad=true;break}const c=f.cost;lm+=c;mats.push({id:m.typeID,name:sdeTypes[m.typeID]||('Type '+m.typeID),qty:q,cost:c,price:q?c/q:0})}
         if(bad){unpriced++;rows.push({name,bpId:l.m.type_id,R:l.R,me:l.me,te:l.te,skip:true});continue}
         const out1=l.prod.quantity*l.R,pf=fill(pb.buy,out1),lj=lm*idx*(1+fac+scc),lf=pf.cost*fee,lh=(l.act.time||0)*l.R/3600*(1-l.te/100)*(1-timeB);
-        mat+=lm;rev+=pf.cost;fees+=lf;job+=lj;hours+=lh;runs+=l.R;units+=l.m.quantity||1;
+        if(pf.units<out1)partialOutput++;mat+=lm;rev+=pf.cost;fees+=lf;job+=lj;hours+=lh;runs+=l.R;units+=l.m.quantity||1;
         rows.push({name,bpId:l.m.type_id,R:l.R,me:l.me,te:l.te,mat:lm,rev:pf.cost,profit:pf.cost-lf-lm-lj,covered:pf.units,out:out1,job:lj,fees:lf,hours:lh,mats,prodName:sdeTypes[l.prod.typeID]||('Type '+l.prod.typeID),qtyOut:out1});
       }
       const cost=x.c.price+mat+job,profit=rev-fees-mat-job-x.c.price;
-      results.push({c:x.c,other:x.other,mat,job,hours,unpriced,runs,units,rows,profit,roi:cost?profit/cost:0,perRun:runs?profit/runs:0,perBp:units?profit/units:0,perHour:hours?profit/hours:0});
+      results.push({c:x.c,other:x.other,mat,job,hours,unpriced,partialOutput,runs,units,rows,profit,roi:cost?profit/cost:0,perRun:runs?profit/runs:0,perBp:units?profit/units:0,perHour:hours?profit/hours:0});
     }
-    const inRange=x=>(minP===0||x.profit>=minP)&&(maxP<=0||x.profit<=maxP),ranged=results.filter(inRange);
+    const inRange=x=>(minP===0||x.profit>=minP)&&(maxP<=0||x.profit<=maxP),fullyCosted=results.filter(x=>x.unpriced===0),incomplete=results.filter(x=>x.unpriced>0),ranged=fullyCosted.filter(inRange);
     ranged.sort((a,b)=>b.profit-a.profit);
     const rangeTxt=(minP!==0||maxP>0)?` · profit ${minP!==0?'from '+fmtMoney(minP):''}${minP!==0&&maxP>0?' ':''}${maxP>0?'up to '+fmtMoney(maxP):''}`:'';
     const top=ranged.slice(0,topN);window._evePlannerScanRows=top;
-    out.innerHTML=top.length?`<h3>Top ${top.length} contracts by estimated profit${rangeTxt}</h3>`+top.map((r,i)=>`<div class="card" style="margin-top:8px"><div class="between"><b>#${i+1} · Contract ${r.c.contract_id}</b><b>${fmtMoney(r.profit)}</b></div><div class="tiny">Price ${fmtMoney(r.c.price)} · ${fmt(r.units)} blueprint(s) · ${fmt(r.runs)} runs · ROI ${pct(r.roi)} · ${fmtMoney(r.perRun)}/run · ${fmtMoney(r.perBp)}/blueprint · ${fmtMoney(r.perHour)}/h · materials ${fmtMoney(r.mat)} · ${r.hours.toFixed(1)} h${r.other?` · ${r.other} non-blueprint item(s) valued at 0`:''}${r.unpriced?` · ${r.unpriced} blueprint(s) without prices, valued at 0`:''}</div>${scanSendButtons(r,i)}<details style="margin-top:6px"><summary>Blueprint breakdown</summary>${table(['Blueprint','Runs','ME/TE','Materials','Sale proceeds','Profit','Calculator'],r.rows.map((b,j)=>b.skip?[esc(b.name),fmt(b.R),b.me+'/'+b.te,'–','no price data','–','–']:[esc(b.name),fmt(b.R),b.me+'/'+b.te,fmtMoney(b.mat),fmtMoney(b.rev)+(b.covered<b.out?` (${fmt(b.covered)}/${fmt(b.out)} sold)`:''),fmtMoney(b.profit),`<button class="secondary sendToCalc" data-i="${i}" data-j="${j}">Send</button>`]).concat(scanTotalsRows(r)))}</details></div>`).join(''):`<div class="empty">${results.length?'No contracts fall inside this profit range ('+results.length+' priced contract(s) were outside it).':'No contracts with priced blueprints found for this station.'}</div>`;
-    st.textContent=`Done · ${list.length.toLocaleString()} contracts with blueprints · ${cand.length} fully priced${(minP!==0||maxP>0)?' · '+ranged.length+' in profit range':''} · ${usePub?'published data from '+new Date(pub.m.updated).toLocaleString():'EVE Ref market data'}`+(bpoSkipped?` · ${bpoSkipped} contracts with BPOs skipped (unlimited runs, not valued)`:'')+(failed?` · ${failed} market lookups failed`:'');prog(1,1);
+    out.innerHTML=top.length?`<h3>Top ${top.length} contracts by estimated profit${rangeTxt}</h3>`+top.map((r,i)=>`<div class="card" style="margin-top:8px"><div class="between"><b>#${i+1} · Contract ${r.c.contract_id}</b><b>${fmtMoney(r.profit)}</b></div><div class="tiny">Price ${fmtMoney(r.c.price)} · ${fmt(r.units)} blueprint(s) · ${fmt(r.runs)} runs · ROI ${pct(r.roi)} · ${fmtMoney(r.perRun)}/run · ${fmtMoney(r.perBp)}/blueprint · ${fmtMoney(r.perHour)}/h · materials ${fmtMoney(r.mat)} · ${r.hours.toFixed(1)} h${r.partialOutput?` · ${r.partialOutput} blueprint output(s) only partly covered by buy orders; unsold output valued at 0`:''}${r.other?` · ${r.other} non-blueprint item(s) valued at 0`:''}${r.unpriced?` · ${r.unpriced} blueprint(s) without prices, valued at 0`:''}</div>${scanSendButtons(r,i)}<details style="margin-top:6px"><summary>Blueprint breakdown</summary>${table(['Blueprint','Runs','ME/TE','Materials','Sale proceeds','Profit','Calculator'],r.rows.map((b,j)=>b.skip?[esc(b.name),fmt(b.R),b.me+'/'+b.te,'–','no price data','–','–']:[esc(b.name),fmt(b.R),b.me+'/'+b.te,fmtMoney(b.mat),fmtMoney(b.rev)+(b.covered<b.out?` (${fmt(b.covered)}/${fmt(b.out)} sold)`:''),fmtMoney(b.profit),`<button class="secondary sendToCalc" data-i="${i}" data-j="${j}">Send</button>`]).concat(scanTotalsRows(r)))}</details></div>`).join(''):`<div class="empty">${fullyCosted.length?'No fully costed contracts fall inside this profit range ('+fullyCosted.length+' fully costed contract(s) were outside it).':'No fully costed contracts found. '+incomplete.length+' contract(s) were excluded because market prices or depth were incomplete.'}</div>`;
+    st.textContent=`Done · ${list.length.toLocaleString()} contracts with blueprints · ${fullyCosted.length} fully costed · ${incomplete.length} excluded for incomplete market depth/prices${(minP!==0||maxP>0)?' · '+ranged.length+' in profit range':''} · ${usePub?'published data from '+new Date(pub.m.updated).toLocaleString():'EVE Ref market data'}`+(bpoSkipped?` · ${bpoSkipped} contracts with BPOs skipped (unlimited runs, not valued)`:'')+(failed?` · ${failed} market lookups failed`:'');prog(1,1);
   }catch(e){st.textContent='Scan failed: '+e.message}
   finally{btn.disabled=false;stop.disabled=true}
 }
@@ -931,8 +1030,8 @@ async function scanItems(items){let rows=[];$('#marketResult').innerHTML='<div c
 function scanTop(){let items=fifo().sort((a,b)=>b.buyq+b.sellq-(a.buyq+a.sellq)).slice(0,8).map(x=>x.id);if(items.length)scanItems(items);else showMsg('No transaction history to scan.')}
 function scanAssetItems(){let items=[...new Set(assets().sort((a,b)=>b[4]-a[4]).slice(0,8).map(x=>x[0]))];if(items.length)scanItems(items);else showMsg('No assets to scan.')}
 function removeCharacter(id){if(!confirm('Remove '+name(id)+' and its saved data from this browser? This does not revoke authorization at EVE.'))return;let c=chars();delete c[id];store.set('chars',c);store.del('data:'+id);selected='all';populateSelect();render()}
-function exportData(){let payload={version:2,chars:chars(),data:Object.fromEntries(ids().map(id=>[id,data(id)])),cfg:cfg(),names:names(),plans:store.get('plans',[]),prices:priceMap(),plannerSettings:store.get('plannerSettings',null),plannerQuotes:store.get('plannerQuotes',{}),facilityPresets:store.get('facilityPresets',[]),productionQueue:store.get('productionQueue',[])};let blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='eve-ledger-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
-async function importData(file){let p=JSON.parse(await file.text());if(!p.chars||!p.data)throw Error('Backup format not recognized');store.set('chars',p.chars);Object.entries(p.data).forEach(([id,d])=>store.set('data:'+id,d));if(p.cfg)store.set('cfg',p.cfg);if(p.names)store.set('names',p.names);if(p.plans)store.set('plans',p.plans);if(p.prices)store.set('prices',p.prices);if(p.plannerSettings)store.set('plannerSettings',p.plannerSettings);if(p.plannerQuotes)store.set('plannerQuotes',p.plannerQuotes);if(p.facilityPresets)store.set('facilityPresets',p.facilityPresets);if(p.productionQueue)store.set('productionQueue',p.productionQueue);loadPlannerSettings();populateSelect();render();showMsg('Backup imported.','good')}
+function exportData(){if(!confirm('This full backup contains EVE OAuth access and refresh tokens. Keep it private and never upload or send it to anyone. Continue?'))return;let payload={version:2,chars:chars(),data:Object.fromEntries(ids().map(id=>[id,data(id)])),cfg:cfg(),names:names(),plans:store.get('plans',[]),prices:priceMap(),plannerSettings:store.get('plannerSettings',null),plannerQuotes:store.get('plannerQuotes',{}),facilityPresets:store.get('facilityPresets',[]),productionQueue:store.get('productionQueue',[])};let blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='eve-ledger-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
+async function importData(file){let p=JSON.parse(await file.text());if(!p.chars||!p.data)throw Error('Backup format not recognized');store.set('chars',p.chars);Object.entries(p.data).forEach(([id,d])=>store.set('data:'+id,d));const persisted=await Promise.all(Object.keys(p.data).map(id=>flushCharacterData(id)));if(persisted.some(ok=>!ok))throw Error('Some character data could not be saved. Free browser storage and try again.');if(p.cfg)store.set('cfg',p.cfg);if(p.names)store.set('names',p.names);if(p.plans)store.set('plans',p.plans);if(p.prices)store.set('prices',p.prices);if(p.plannerSettings)store.set('plannerSettings',p.plannerSettings);if(p.plannerQuotes)store.set('plannerQuotes',p.plannerQuotes);if(p.facilityPresets)store.set('facilityPresets',p.facilityPresets);if(p.productionQueue)store.set('productionQueue',p.productionQueue);loadPlannerSettings();populateSelect();render();showMsg('Backup imported.','good')}
 $('#nav').addEventListener('click',e=>{let b=e.target.closest('[data-page]');if(b)page(b.dataset.page)});
 $('#charSelect').addEventListener('change',e=>{selected=e.target.value;render()});
 $('#addChar').onclick=login;$('#syncAll').onclick=syncSelected;
@@ -944,11 +1043,11 @@ $('#savedPlans').addEventListener('click',e=>{let l=e.target.closest('.loadPlan'
 $('#settingsChars').addEventListener('click',e=>{let b=e.target.closest('.removeChar');if(b)removeCharacter(b.dataset.id)});
 $('#saveSettings').onclick=()=>{store.set('cfg',{tax:+$('#cfgTax').value||0,broker:+$('#cfgBroker').value||0});renderTrading();showMsg('Settings saved.','good')};
 $('#exportData').onclick=exportData;$('#importData').onchange=async e=>{try{await importData(e.target.files[0])}catch(x){showMsg(x.message,'bad')}};
-$('#clearData').onclick=()=>{if(confirm('Delete all EVE Ledger data from this browser?')){for(let i=localStorage.length-1;i>=0;i--){let k=localStorage.key(i);if(k.startsWith('el:'))localStorage.removeItem(k)}location.reload()}};
-function init(){loadPlannerSettings();navDraw();populateSelect();render();handleOAuth()}
+$('#clearData').onclick=async()=>{if(!confirm('Delete all EVE Ledger data and cached character/contract/SDE data from this browser? This cannot be undone.'))return;for(let i=localStorage.length-1;i>=0;i--){let k=localStorage.key(i);if(k&&(k.startsWith('el:')||k.startsWith('eveBz2Rate:')||['eveBpListV2','eveFacOverrides'].includes(k)))localStorage.removeItem(k)}try{if(characterDataDB){characterDataDB.close();characterDataDB=null}if(window.indexedDB)await Promise.all(['eve-ledger-character-data','eve-ledger-sde-cache','eve-contract-finder-v2'].map(name=>new Promise(resolve=>{try{const req=indexedDB.deleteDatabase(name);req.onsuccess=req.onerror=req.onblocked=()=>resolve()}catch(e){resolve()}})))}finally{location.reload()}};
+async function init(){loadPlannerSettings();navDraw();await hydrateCharacterData();populateSelect();render();handleOAuth()}
 
 // Initialize last, so a startup failure elsewhere cannot leave the scanner button inert.
-try{init()}catch(e){console.error('EVE Ledger startup error:',e);const st=$('#contractStatus');if(st)st.textContent='Startup error (scanner is still available)';}
+init().catch(e=>{console.error('EVE Ledger startup error:',e);const st=$('#contractStatus');if(st)st.textContent='Startup error (scanner is still available)';});
 
 </script>
 <script>
@@ -1249,7 +1348,7 @@ function setBlueprints(groups,rows){
   BP=rows.map(r=>({id:Number(r[0]),n:r[1],l:r[1].toLowerCase(),g:groups[r[2]]}));
 }
 async function esi(path,opts){
-  const r=await fetchTimed(ESI+path,opts,20000,'EVE Online API request');
+  const r=window.eveEsiFetch?await window.eveEsiFetch(ESI+path,opts,'contract finder '+path):await fetchTimed(ESI+path,opts,20000,'EVE Online API request');
   if(!r.ok)throw new Error('ESI request failed: HTTP '+r.status);
   return r;
 }
@@ -1482,7 +1581,7 @@ window.eveEnsureContractsLoaded=function(){
     const idx=f.mfg_index, base=idx==null?null:50e6*idx/100;
     const job=base==null?null:base*(1-role.cost/100)+base*((tax??0)/100+.04);
     const sc=(tax==null?.5:Math.max(0,1-tax/10))*35+Math.min(1,(me+te/10)/12)*25+Math.min(1,(role.me+role.cost+role.time/5)/12)*15+(idx==null?.4:Math.max(0,1-idx/10))*15+Math.max(0,1-f.jumps/10)*10;
-    return {o,role,mul,tax,rigMe,rigTe,me,te,idx,job,score:Math.round(sc),verified:!!o};
+    return {o,role,mul,tax,rigMe,rigTe,me,te,idx,job,score:Math.round(sc),verified:!!o&&o.rigMe!==''&&o.rigMe!=null&&o.rigTe!==''&&o.rigTe!=null};
   }
   const pct=v=>v==null?'?':(Math.round(v*100)/100)+'%', isk=v=>v==null?'?':Math.round(v).toLocaleString()+' ISK';
   const img=f=>f.type_id?`<img loading="lazy" src="https://images.evetech.net/types/${f.type_id}/render?size=256" alt="" onerror="this.replaceWith(document.createTextNode('🏗️'))">`:'🏭';

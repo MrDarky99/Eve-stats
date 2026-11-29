@@ -12,10 +12,21 @@ const SNAP_BASE = 'https://data.everef.net/market-orders/', LEVELS = 40, TRIM_AT
 const STATIONS = new Set([60003760, 60008494, 60011866, 60004588, 60005686]); // Jita, Amarr, Dodixie, Rens, Hek
 const UA = {'User-Agent': 'EVE-Ledger data builder (github.com/mrdarky99/Eve-stats)'};
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const timestampMs = value => { const n = Number(value); return (typeof value === 'number' || /^\d{10,13}$/.test(String(value ?? ''))) && Number.isFinite(n) ? (n < 1e12 ? n * 1000 : n) : Date.parse(value); };
 async function get(url) {
-  for (let i = 0; i < 4; i++) {
-    try { const r = await fetch(url, {headers: UA}); if (r.ok) return r; } catch {}
-    await sleep(1000 * (i + 1));
+  for (let i = 0; i < 5; i++) {
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const r = await fetch(url, {headers: UA, signal: controller.signal});
+      if (r.ok) return r;
+      const retry = r.headers.get('Retry-After');
+      const retryMs = retry ? (Number.isFinite(+retry) ? +retry * 1000 : Math.max(0, Date.parse(retry) - Date.now())) : 0;
+      if (![408, 425, 429, 500, 502, 503, 504].includes(r.status) || i === 4) return null;
+      await sleep(Math.max(retryMs, Math.min(30000, 1000 * 2 ** i)));
+    } catch {
+      if (i === 4) return null;
+      await sleep(Math.min(30000, 1000 * 2 ** i));
+    } finally { clearTimeout(timer); }
   }
   return null;
 }
@@ -24,7 +35,7 @@ async function get(url) {
 // wanted = Set of type ids to keep, or null to keep every type that has orders in the hub regions.
 async function readSnapshot(file, wanted, hubs) {
   const books = Object.fromEntries(hubs.map(r => [r, {}])), snap = {}, regions = new Set(hubs);
-  let ix = null, scanned = 0, kept = 0;
+  let ix = null, scanned = 0, matched = 0;
   const proc = spawn('bzip2', ['-dc', file], {stdio: ['ignore', 'pipe', 'inherit']});
   const exited = new Promise((res, rej) => { proc.on('error', rej); proc.on('close', code => code === 0 ? res() : rej(new Error('bzip2 exited with code ' + code))); });
   exited.catch(() => {});
@@ -41,21 +52,27 @@ async function readSnapshot(file, wanted, hubs) {
     if (!regions.has(reg)) continue;
     const t = +row[ix.type_id];
     if (wanted && !wanted.has(t)) continue;
-    const b = books[reg][t] || (books[reg][t] = [[], []]);
+    const price = +row[ix.price], volume = +row[ix.volume_remain];
+    if (!(price > 0) || !(volume > 0) || !Number.isFinite(price) || !Number.isFinite(volume)) continue;
+    const b = books[reg][t] || (books[reg][t] = [new Map(), new Map()]);
     const side = /^(true|1)$/i.test(row[ix.is_buy_order]) ? 1 : 0, lv = b[side];
-    lv.push([+row[ix.price], +row[ix.volume_remain]]);
-    if (lv.length > TRIM_AT) { lv.sort(side ? (a, c) => c[0] - a[0] : (a, c) => a[0] - c[0]); lv.length = LEVELS; } // keeps memory bounded when every type is kept
-    kept++;
+    lv.set(price, (lv.get(price) || 0) + volume);
+    if (lv.size > TRIM_AT) {
+      const keys = [...lv.keys()].sort(side ? (a, c) => c - a : (a, c) => a - c);
+      for (const k of keys.slice(LEVELS)) lv.delete(k);
+    } // aggregate all orders at a price, retaining the best price levels rather than 40 individual orders
+    matched++;
     if (!snap[reg] && ix.http_last_modified !== undefined && row[ix.http_last_modified]) snap[reg] = row[ix.http_last_modified];
   }
   await exited;
   for (const reg of hubs) for (const t in books[reg]) {
     const [sells, buys] = books[reg][t];
-    sells.sort((a, b) => a[0] - b[0]); buys.sort((a, b) => b[0] - a[0]);
-    if (sells.length > LEVELS) sells.length = LEVELS;
-    if (buys.length > LEVELS) buys.length = LEVELS;
+    books[reg][t] = [
+      [...sells].map(([price, volume]) => [price, volume]).sort((a, b) => a[0] - b[0]).slice(0, LEVELS),
+      [...buys].map(([price, volume]) => [price, volume]).sort((a, b) => b[0] - a[0]).slice(0, LEVELS)
+    ];
   }
-  return {books, snap, scanned, kept};
+  return {books, snap, scanned, matched};
 }
 async function snapshotUrl() {
   const r = await get(SNAP_BASE + 'index.json');
@@ -98,11 +115,17 @@ const idx = await (await get('https://data.everef.net/public-contracts/index.jso
 const f = (idx.files || []).find(x => x.name === 'public-contracts-latest.v2.tar.bz2');
 if (!f) throw new Error('Snapshot not listed in EVE Ref index');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eve-'));
+process.on('exit', () => { try { fs.rmSync(tmp, {recursive: true, force: true}); } catch {} });
 const arc = path.join(tmp, 'c.tar.bz2');
 fs.writeFileSync(arc, Buffer.from(await (await get(f.url)).arrayBuffer()));
 execFileSync('tar', ['-xjf', arc, '-C', tmp]);
 const files = walk(tmp), find = n => files.find(p => path.basename(p) === n);
 const meta = JSON.parse(fs.readFileSync(find('meta.json'), 'utf8'));
+const scrapeRaw = meta.scrape_end, scrapeNum = Number(scrapeRaw);
+const scrapeAt = (typeof scrapeRaw === 'number' || /^\d{10,13}$/.test(String(scrapeRaw ?? ''))) ? (scrapeNum < 1e12 ? scrapeNum * 1000 : scrapeNum) : Date.parse(scrapeRaw);
+if (!Number.isFinite(scrapeAt) || scrapeAt > Date.now() + 60 * 60 * 1000 || Date.now() - scrapeAt > 24 * 60 * 60 * 1000) {
+  throw new Error(`Public contract snapshot is missing a valid scrape_end or is older than 24 hours (${scrapeRaw ?? 'missing'}); keeping the previous deployment.`);
+}
 
 // 2) Blueprint recipes from the SDE
 console.log('Loading blueprint recipes…');
@@ -161,13 +184,17 @@ const snapFile = path.join(tmp, 'orders.csv.bz2');
 fs.writeFileSync(snapFile, Buffer.from(await snapRes.arrayBuffer()));
 console.log(`Reading ${(fs.statSync(snapFile).size / 1048576).toFixed(1)} MiB snapshot…`);
 const snapshot = await readSnapshot(snapFile, null, HUBS);
-console.log(`${snapshot.scanned.toLocaleString()} orders scanned, ${snapshot.kept.toLocaleString()} kept.`);
+console.log(`${snapshot.scanned.toLocaleString()} orders scanned, ${snapshot.matched.toLocaleString()} orders matched in the five hub regions.`);
 if (snapshot.scanned < 200000) throw new Error(`Snapshot looks incomplete (${snapshot.scanned} orders); keeping the previous deployment.`);
-const jitaAt = Date.parse(snapshot.snap[HUBS[0]]);
-if (Number.isFinite(jitaAt) && Date.now() - jitaAt > MAX_SNAPSHOT_AGE_MS) throw new Error(`Snapshot is too old (${snapshot.snap[HUBS[0]]}); keeping the previous deployment.`);
+const jitaAt = timestampMs(snapshot.snap[HUBS[0]]);
+if (!Number.isFinite(jitaAt)) throw new Error('Market snapshot has no valid Jita last-modified timestamp; keeping the previous deployment.');
+if (Date.now() - jitaAt > MAX_SNAPSHOT_AGE_MS || jitaAt > Date.now() + 60 * 60 * 1000) throw new Error(`Snapshot is too old or has a future timestamp (${snapshot.snap[HUBS[0]]}); keeping the previous deployment.`);
 for (const reg of HUBS) {
   const have = Object.keys(snapshot.books[reg]).length;
   const need = [...types].filter(t => snapshot.books[reg][t]).length;
+  if (!have) throw new Error(`Market snapshot contains no orders for hub region ${reg}; keeping the previous deployment.`);
+  const regionAt = timestampMs(snapshot.snap[reg]);
+  if (Number.isFinite(regionAt) && (Date.now() - regionAt > MAX_SNAPSHOT_AGE_MS || regionAt > Date.now() + 60 * 60 * 1000)) throw new Error(`Market snapshot for region ${reg} is too old or has a future timestamp; keeping the previous deployment.`);
   console.log(`  region ${reg}: books for ${have} item types (${need}/${types.size} of the contract blueprint items)`);
 }
 if ([...types].filter(t => snapshot.books[HUBS[0]][t]).length < types.size * 0.5) throw new Error('Too few Jita markets found in the snapshot; keeping the previous deployment.');
@@ -175,7 +202,7 @@ if ([...types].filter(t => snapshot.books[HUBS[0]][t]).length < types.size * 0.5
 // 5) Write the files
 fs.mkdirSync(OUT, {recursive: true});
 const updated = new Date().toISOString();
-fs.writeFileSync(path.join(OUT, 'contracts.json'), JSON.stringify({updated, scrape_end: meta.scrape_end, contracts: kept.map(c => [c.id, c.price, c.station, c.exp, c.items, c.rows])}));
+fs.writeFileSync(path.join(OUT, 'contracts.json'), JSON.stringify({updated, scrape_end: new Date(scrapeAt).toISOString(), contracts: kept.map(c => [c.id, c.price, c.station, c.exp, c.items, c.rows])}));
 // One price per item type for valuing assets, mining and losses (replaces ESI /markets/prices/):
 // Jita lowest sell, else Jita highest buy, else the cheapest sell in the other hubs, else their highest buy.
 const prices = {}, allTypes = new Set(HUBS.flatMap(r => Object.keys(snapshot.books[r])));
@@ -192,7 +219,7 @@ console.log(`Wrote prices for ${Object.keys(prices).length} item types.`);
 // Jita keeps the original file name and format; the other hubs get market-<regionId>.json in the same format (now with every traded type).
 for (const reg of HUBS) {
   const file = reg === HUBS[0] ? 'market.json' : `market-${reg}.json`;
-  fs.writeFileSync(path.join(OUT, file), JSON.stringify({updated, region: reg, snapshot: snapshot.snap[reg] || null, source: 'everef-market-orders', complete: true, books: snapshot.books[reg]}));
+  fs.writeFileSync(path.join(OUT, file), JSON.stringify({updated, region: reg, snapshot: snapshot.snap[reg] || null, source: 'everef-market-orders', complete: true, price_level_count: Object.values(snapshot.books[reg]).reduce((n, sides) => n + sides[0].length + sides[1].length, 0), type_count: Object.keys(snapshot.books[reg]).length, books: snapshot.books[reg]}));
 }
 // 6) Facilities within MAX_JUMPS of Jita (EVE Ref + SDE, no ESI).
 // NON-FATAL on purpose: a failure here is written into facilities.json (ok:false + checkpoints) and logged as a GitHub warning,
@@ -369,7 +396,7 @@ async function buildVolume() {
     cp('latest-day', ageDays <= 4, `latest complete day ${s.latest} (${ageDays.toFixed(1)} days old)${ageDays > 4 ? ': dataset looks stale' : ''}`);
     cp('window', s.days >= 25, `${s.days} of the last 30 days present${s.days < 25 ? ': 30-day totals will be too low' : ''}`);
     Object.assign(result, {latest_date: s.latest, days: s.days, v: s.v, types: Object.keys(s.v).length});
-    result.ok = result.types > 1000 && ageDays <= 4;
+    result.ok = result.types > 1000 && ageDays <= 4 && s.days >= 25;
     const jita = s.v[34]; // Tritanium, as a sanity value
     cp('summary', result.types > 1000, `${result.types} types written; Tritanium latest day ${jita ? jita[0].toLocaleString() : 'missing'}, 7d ${jita ? jita[2].toLocaleString() : '?'}, 30d ${jita ? jita[3].toLocaleString() : '?'}`);
   } catch (e) { cp('fatal', false, e.message); }

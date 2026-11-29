@@ -219,11 +219,11 @@ let profileAt=old.profileAt||0,killmailAt=old.killmailAt||0;let tx=old.tx||{},jr
 
 await update('transactions',async()=>{const knownMax=Object.keys(tx).reduce((m,x)=>Math.max(m,+x||0),0);let from=null,loops=0;while(loops++<8){let path='/characters/'+id+'/wallet/transactions/'+(from?'?from_id='+from:'');let r=await request(path,id);if(!r.length)break;r.forEach(t=>tx[t.transaction_id]=[Date.parse(t.date),t.type_id,t.quantity,t.unit_price,+t.is_buy,t.location_id]);let min=Math.min(...r.map(t=>t.transaction_id));if(r.length<2500||min===from||(knownMax&&min<=knownMax))break;from=min}return tx});
 await update('wallet journal',async()=>{const knownMax=old.jrV===2?Object.keys(jr).reduce((m,x)=>Math.max(m,+x||0),0):0;let pageNo=1,total=1,count=0,caughtUp=false;do{let r=await fetch(ESI+'/characters/'+id+'/wallet/journal/?page='+pageNo,{headers:{Authorization:'Bearer '+await token(id)}});if(!r.ok)throw Error('ESI '+r.status+' · wallet/journal');total=+(r.headers.get('X-Pages')||1);let rows=await r.json();rows.forEach(j=>{jr[j.id]=/^flux/.test(j.ref_type)?[Date.parse(j.date),j.ref_type,j.amount,j.balance,j.id,j.context_id||0,j.context_id_type||'',j.first_party_id||0,j.second_party_id||0,String(j.description||'').slice(0,160)]:[Date.parse(j.date),j.ref_type,j.amount,j.balance];count++});if(knownMax&&rows.some(j=>j.id<=knownMax)){caughtUp=true;break;}pageNo++;}while(pageNo<=total&&pageNo<=100);return {count,complete:caughtUp||pageNo>total}});
-let aprev=old.aprev||null,shipLog=old.shipLog||[];
+let aprev=old.aprev||null,shipLog=old.shipLog||[],shipBase=old.shipBase||0;
 await update('assets',async()=>{let pg=await paged('/characters/'+id+'/assets/',id,100);assets=pg.rows.map(a=>[a.type_id,a.quantity,a.location_id,+a.is_singleton,(prices[a.type_id]||0)*a.quantity]);
- if(pg.complete){const cur=pg.rows.filter(a=>a.item_id&&(a.is_singleton||(prices[a.type_id]||0)*a.quantity>=5e7)).map(a=>[a.item_id,a.type_id,a.location_id,(prices[a.type_id]||0)*a.quantity]);
+ if(pg.complete){const cur=pg.rows.filter(a=>a.item_id&&a.location_type!=='item'&&(a.is_singleton||(prices[a.type_id]||0)*a.quantity>=5e7)).map(a=>[a.item_id,a.type_id,a.location_id,(prices[a.type_id]||0)*a.quantity]);
   if(aprev){const now=Date.now(),was=new Map(aprev.map(x=>[x[0],x])),is=new Set(cur.map(x=>x[0]));aprev.forEach(x=>{if(!is.has(x[0]))shipLog.push([now,x[0],x[1],0,x[3],x[2]])});cur.forEach(x=>{if(!was.has(x[0]))shipLog.push([now,x[0],x[1],1,x[3],x[2]])});shipLog=shipLog.slice(-800)}
-  aprev=cur}
+  if(!shipBase)shipBase=Date.now();aprev=cur}
  return pg});
 await update('orders',async()=>{orders=await request('/characters/'+id+'/orders/',id);orders=orders.map(o=>[o.type_id,o.price,o.volume_remain,+!!o.is_buy_order,o.location_id,o.escrow||0,o.order_id,o.range]);return orders});
 await update('wallet',async()=>wallet=await request('/characters/'+id+'/wallet/',id));
@@ -239,7 +239,7 @@ let idsToName=[...assets.map(a=>a[0]),...orders.map(o=>o[0]),...Object.values(tx
 await resolveNames(idsToName,idsToName);
 let av=assets.reduce((s,a)=>s+a[4],0),sell=orders.filter(o=>!o[3]).reduce((s,o)=>s+o[1]*o[2],0),escrow=orders.reduce((s,o)=>s+o[5],0);
 let nw=wallet+av+sell+escrow,hist=old.history||[];let today=new Date().toDateString();if(hist.length&&new Date(hist.at(-1)[0]).toDateString()===today)hist.pop();hist.push([Date.now(),nw]);
-store.set('data:'+id,{aprev,shipLog,jrV:result['wallet journal']?.state==='ok'?2:(old.jrV||0),tx,jr,assets,av,orders,wallet,loc,ship,jobs,mining,planets,skills,standings,kills,history:hist,status:result,syncAt:Date.now(),priceCacheAt:Date.now(),profileAt,killmailAt});
+store.set('data:'+id,{aprev,shipLog,shipBase,jrV:result['wallet journal']?.state==='ok'?2:(old.jrV||0),tx,jr,assets,av,orders,wallet,loc,ship,jobs,mining,planets,skills,standings,kills,history:hist,status:result,syncAt:Date.now(),priceCacheAt:Date.now(),profileAt,killmailAt});
 if(!options.quiet){showMsg(failures.length?('Sync partially completed: '+failures.join(' · ')):'Sync complete for '+name(id),failures.length?'warn':'good');populateSelect();render()}return {id,failures};}
 function saveSectionStatus(id,status){let d=data(id);d.status=status;store.set('data:'+id,d)}
 async function refreshSharedMarketPrices(){
@@ -286,18 +286,36 @@ function renderHyper(){
  const net=sum(R);
  $('#hyperNotice').innerHTML=!R.length?'<div class="notice warn">No flux_* journal entries found. Press Sync all first.</div>':R.some(x=>x.id===undefined)?'<div class="notice warn">Some flux rows lack linking IDs (ref_id / context_id). Press Sync all once to backfill them.</div>':'';
  $('#hyperCards').innerHTML=[card('Nodes bought (tickets)',fmtMoney(spent),tix.filter(x=>x.amt<0).length+' purchases'),card('Ticket refunds',fmtMoney(refund)),card('Payouts (gross)',fmtMoney(sum(pay)),pay.length+' payouts'),card('Flux tax',fmtMoney(sum(tax))),card('Net ISK (no ship value)',fmtMoney(net))].join('');
- // match each payout to your ticket spend: same context_id first, else a single ticket row near half the payout
- const used=new Set(),rows=[];
+ // ---- raffle maths: payout arrives either way; ship coming back = won, ship gone = lost, refund only = expired
+ const SH=charIds().flatMap(id=>(data(id).shipLog||[]).filter(e=>e[4]>=1e7).map(e=>({t:e[0],type:e[2],dir:e[3],v:e[4],ch:id}))).sort((a,b)=>a.t-b.t);
+ const usedT=new Set(),usedS=new Set(),rows=[];let nW=0,nL=0,nE=0,prof=0;
+ const pickLeft=(ch,t,pot)=>SH.filter(e=>e.ch===ch&&!e.dir&&!usedS.has(e)&&e.t<=t+2*DAY&&e.t>=t-14*DAY).map(e=>[e,Math.abs(Math.log(pot/(1.11*e.v)))]).filter(a=>a[1]<Math.log(2.5)).sort((a,b)=>a[1]-b[1])[0];
+ const pickBack=(e,t)=>SH.find(a=>a.ch===e.ch&&a.dir&&!usedS.has(a)&&a.type===e.type&&a.t>=e.t&&a.t<=t+3*DAY);
  pay.forEach(p=>{
-  const tx=tax.reduce((b,x)=>Math.abs(x.t-p.t)<=12e4&&(!b||Math.abs(x.t-p.t)<Math.abs(b.t-p.t))?x:b,null);
-  let m=p.ctx?tix.filter(x=>x.amt<0&&!used.has(x)&&x.ctx===p.ctx):[];
-  if(!m.length){const c=tix.filter(x=>x.amt<0&&!used.has(x)&&x.t<=p.t+6e4).map(x=>[x,Math.abs(-x.amt-p.amt/2)/(p.amt/2)]).filter(a=>a[1]<=.25).sort((a,b)=>a[1]-b[1])[0];if(c)m=[c[0]]}
-  m.forEach(x=>used.add(x));
-  const cost=-sum(m),net=p.amt+(tx?tx.amt:0)-cost;
-  rows.push([T(p.t),fmtMoney(p.amt),tx?fmtMoney(tx.amt):'?',m.length?fmtMoney(-cost)+(m[0].ctx&&m[0].ctx===p.ctx?' (id)':' (guess)'):'no match',m.length?fmtMoney(net):'-']);
+  const tx=tax.reduce((b,x)=>Math.abs(x.t-p.t)<=12e4&&(!b||Math.abs(x.t-p.t)<Math.abs(b.t-p.t))?x:b,null),taxAmt=tx?tx.amt:-p.amt*.05;
+  let m=p.ctx?tix.filter(x=>x.amt<0&&!usedT.has(x)&&x.ctx===p.ctx):[];
+  if(!m.length){const c=tix.filter(x=>x.amt<0&&!usedT.has(x)&&x.ch===p.ch&&x.t<=p.t+6e4).map(x=>[x,Math.abs(-x.amt-p.amt/2)/(p.amt/2)]).filter(a=>a[1]<=.25).sort((a,b)=>a[1]-b[1])[0];if(c)m=[c[0]]}
+  m.forEach(x=>usedT.add(x));
+  const cost=m.length?-sum(m):p.amt/2,costTxt=fmtMoney(cost)+(m.length?'':' (est. half)');
+  const base=data(p.ch).shipBase||0,Lf=pickLeft(p.ch,p.t,p.amt);
+  let res,ship='no ship movement seen',sv=0;
+  if(Lf){const e=Lf[0];usedS.add(e);const back=pickBack(e,p.t);if(back){usedS.add(back);res='Won';ship=(nm[e.type]||e.type)+' left, came back'}else{res='Lost';sv=e.v;ship=(nm[e.type]||e.type)+' gone ('+fmtMoney(e.v)+')'}}
+  else res=(!base||p.t<base)?'Unknown':'Won?';
+  const profit=p.amt+taxAmt-cost-sv;prof+=profit;if(res==='Lost')nL++;else if(res!=='Unknown')nW++;
+  rows.push([p.t,T(p.t),res,esc(ship),fmtMoney(p.amt),fmtMoney(taxAmt),costTxt,fmtMoney(profit)]);
  });
- const open=tix.filter(x=>x.amt<0&&!used.has(x));
- $('#hyperRaffles').innerHTML=table(['Payout time','Payout','Tax','Your nodes','Profit (ISK)'],rows.reverse())+(open.length?'<div class="muted">'+open.length+' node purchases ('+fmtMoney(-sum(open))+') have no payout yet: raffles still running, lost, or not matched.</div>':'');
+ tix.filter(x=>x.amt>0).forEach(r=>{
+  const mt=tix.find(x=>x.amt<0&&!usedT.has(x)&&x.t<=r.t&&Math.abs(-x.amt-r.amt)/r.amt<.01);if(mt)usedT.add(mt);
+  const Lf=pickLeft(r.ch,r.t,r.amt*2);let ship='ship return not seen';
+  if(Lf){const e=Lf[0];usedS.add(e);const back=pickBack(e,r.t);if(back)usedS.add(back);ship=(nm[e.type]||e.type)+(back?' left, came back':' left, not back yet')}
+  nE++;prof+=mt?r.amt+mt.amt:0;rows.push([r.t,T(r.t),'Expired',esc(ship),'-','-',mt?fmtMoney(-mt.amt):'?',mt?fmtMoney(r.amt+mt.amt)+' (HyperCores lost)':'-']);
+ });
+ rows.sort((a,b)=>b[0]-a[0]);
+ const open=tix.filter(x=>x.amt<0&&!usedT.has(x)),pend=SH.filter(e=>!e.dir&&!usedS.has(e)&&e.t>Date.now()-14*DAY);
+ $('#hyperCards').innerHTML+=[card('Won / Lost / Expired',nW+' / '+nL+' / '+nE,'Won? = payout seen, ship never seen leaving'),card('Win rate',nW+nL?pct(nW/(nW+nL)):'-'),card('Profit (ISK, ships valued)',fmtMoney(prof),'payout − 5% tax − your nodes − lost ship')].join('');
+ $('#hyperRaffles').innerHTML=table(['Time','Result','Ship','Payout','Tax','Your nodes','Profit'],rows.map(r=>r.slice(1)))
+  +'<div class="muted">Win: ship comes back and payout arrives, profit = payout − tax − nodes. Lost: ship does not come back, profit also minus the ship value. Expired: refund only, ship returns, only HyperCores are lost.</div>'
+  +(open.length?'<div class="muted">Still open or unmatched: '+open.length+' node purchases ('+fmtMoney(-sum(open))+')'+(pend.length?'; ships gone with no result yet: '+pend.map(e=>esc(nm[e.type]||e.type)).join(', '):'')+'.</div>':'');
  // ship movements
  const L=charIds().flatMap(id=>(data(id).shipLog||[]).filter(e=>e[4]>=1e7).map(e=>({t:e[0],type:e[2],dir:e[3],v:e[4],ch:id}))).sort((a,b)=>b.t-a.t).slice(0,40);
  $('#hyperShips').innerHTML=table(['Seen at sync','Item','Moved','Value','Nearest flux row'],L.map(e=>{const n=R.reduce((b,x)=>!b||Math.abs(x.t-e.t)<Math.abs(b.t-e.t)?x:b,null),dh=n?Math.abs(n.t-e.t)/36e5:0;return [T(e.t),esc(nm[e.type]||e.type),e.dir?'arrived':'left',fmtMoney(e.v),n?esc(n.type)+' · '+(dh<48?dh.toFixed(1)+' h apart':'>2 days apart'):'-']}))+'<div class="muted">Movements are only detected between two syncs, so sync often. The first sync after this update only sets the baseline.</div>';

@@ -122,7 +122,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline-offset:2px
 <div id="cf-results"></div>
 </div><div class="notice warn">Market estimates use Jita regional order snapshots, not guaranteed fill prices or depth-aware execution. Facility/system inputs are estimates. Nearby player structures cannot be reliably enumerated publicly; enter your preferred facility and its bonuses manually. Blueprint database is CCP SDE data.</div></section>
 <section class="section" id="profiles"><h1>Character profiles</h1><div class="muted">Skills and standings are fetched when the character has authorized the requested ESI scopes. The app does not infer skills from missing data.</div><div id="profileTable" style="margin-top:12px"></div></section>
-<section class="section" id="settings"><h1>Settings & data</h1><div class="notice warn">This app is a browser-only GitHub Pages application. EVE OAuth tokens are stored in browser local storage. Use a trusted browser, avoid shared devices, and remove authorization when finished.</div><div class="formgrid"><div class="field"><label>Default estimated sales tax (%)</label><input id="cfgTax" type="number" step=".01"></div><div class="field"><label>Default estimated broker fee (%)</label><input id="cfgBroker" type="number" step=".01"></div></div><div class="row" style="margin-top:10px"><button id="saveSettings">Save settings</button><button class="secondary" id="exportData">Export JSON backup</button><label class="secondary" style="padding:9px;border:1px solid var(--line);border-radius:8px;cursor:pointer">Import backup <input id="importData" type="file" accept=".json,application/json" hidden></label><button class="danger" id="clearData">Clear all local data</button></div><h2>Characters</h2><div id="settingsChars"></div><h2>Storage notes</h2><div class="notice">Data is stored on this browser and is not synced between devices. Export a backup periodically. Removing a character deletes its local data; it does not itself revoke EVE authorization.</div></section>
+<section class="section" id="settings"><h1>Settings & data</h1><div class="notice warn">This app is a browser-only GitHub Pages application. EVE OAuth tokens are stored in browser local storage. Use a trusted browser, avoid shared devices, and remove authorization when finished.</div><div class="formgrid"><div class="field"><label>Default estimated sales tax (%)</label><input id="cfgTax" type="number" step=".01"></div><div class="field"><label>Default estimated broker fee (%)</label><input id="cfgBroker" type="number" step=".01"></div></div><div class="row" style="margin-top:10px"><button id="saveSettings">Save settings</button><button class="secondary" id="exportData">Export JSON backup</button><label class="secondary" style="padding:9px;border:1px solid var(--line);border-radius:8px;cursor:pointer">Import backup <input id="importData" type="file" accept=".json,application/json" hidden></label><button class="danger" id="clearData">Clear all local data</button></div><div class="card" style="margin-top:14px"><h2 style="margin-top:0">Diagnostic export</h2><p class="muted">Create a local ZIP containing character data, wallet records, assets, HyperNet tracking, sync diagnostics and cached reference data. OAuth access and refresh tokens are excluded. This export does not contact ESI.</p><button id="exportDiagnostic" class="secondary">Download all diagnostic data (.zip)</button><div id="diagnosticStatus" class="muted" style="margin-top:8px" aria-live="polite"></div></div><h2>Characters</h2><div id="settingsChars"></div><h2>Storage notes</h2><div class="notice">Data is stored on this browser and is not synced between devices. Export a backup periodically. Removing a character deletes its local data; it does not itself revoke EVE authorization.</div></section>
 <div class="foot">EVE Ledger · Browser-local dashboard · EVE Online is a trademark of CCP Games. This project is unofficial and not affiliated with CCP.</div>
 </main></div>
 <script>
@@ -1031,6 +1031,78 @@ async function scanItems(items){let rows=[];$('#marketResult').innerHTML='<div c
 function scanTop(){let items=fifo().sort((a,b)=>b.buyq+b.sellq-(a.buyq+a.sellq)).slice(0,8).map(x=>x.id);if(items.length)scanItems(items);else showMsg('No transaction history to scan.')}
 function scanAssetItems(){let items=[...new Set(assets().sort((a,b)=>b[4]-a[4]).slice(0,8).map(x=>x[0]))];if(items.length)scanItems(items);else showMsg('No assets to scan.')}
 function removeCharacter(id){if(!confirm('Remove '+name(id)+' and its saved data from this browser? This does not revoke authorization at EVE.'))return;let c=chars();delete c[id];store.set('chars',c);store.del('data:'+id);selected='all';populateSelect();render()}
+
+// Privacy-safe diagnostic export. Reads local browser caches only; it makes no network/ESI requests.
+function diagnosticSafe(value,key=''){
+  if(/^(access|refresh|access_token|refresh_token|token|authorization|client_secret|secret|code_verifier)$/i.test(key)||/(access.?token|refresh.?token|client.?secret|authorization)/i.test(key))return undefined;
+  if(value===null||value===undefined||typeof value==='string'||typeof value==='number'||typeof value==='boolean')return value;
+  if(value instanceof Date)return value.toISOString();
+  if(value instanceof ArrayBuffer)return {__type:'ArrayBuffer',base64:diagnosticBase64(new Uint8Array(value))};
+  if(ArrayBuffer.isView(value))return {__type:value.constructor.name,base64:diagnosticBase64(new Uint8Array(value.buffer,value.byteOffset,value.byteLength))};
+  if(Array.isArray(value))return value.map(v=>diagnosticSafe(v)).filter(v=>v!==undefined);
+  if(typeof value==='object'){const out={};for(const [k,v] of Object.entries(value)){const safe=diagnosticSafe(v,k);if(safe!==undefined)out[k]=safe;}return out;}
+  return String(value);
+}
+function diagnosticBase64(bytes){let binary='';const step=0x8000;for(let i=0;i<bytes.length;i+=step)binary+=String.fromCharCode(...bytes.subarray(i,i+step));return btoa(binary);}
+function diagnosticCrc32(bytes){let c=-1;for(const b of bytes){c^=b;for(let k=0;k<8;k++)c=(c>>>1)^((c&1)?0xedb88320:0);}return (c^-1)>>>0;}
+function diagnosticZip(files){
+  const enc=new TextEncoder(),locals=[],centrals=[];let offset=0;
+  const u16=n=>[n&255,(n>>>8)&255],u32=n=>[n&255,(n>>>8)&255,(n>>>16)&255,(n>>>24)&255];
+  for(const [name,content] of Object.entries(files)){
+    const nb=enc.encode(name),data=content instanceof Uint8Array?content:enc.encode(typeof content==='string'?content:JSON.stringify(content,null,2));
+    const crc=diagnosticCrc32(data),local=new Uint8Array([...u32(0x04034b50),...u16(20),...u16(0),...u16(0),...u16(0),...u16(0),...u32(crc),...u32(data.length),...u32(data.length),...u16(nb.length),...u16(0),...nb,...data]);
+    locals.push(local);
+    const central=new Uint8Array([...u32(0x02014b50),...u16(20),...u16(20),...u16(0),...u16(0),...u16(0),...u16(0),...u32(crc),...u32(data.length),...u32(data.length),...u16(nb.length),...u16(0),...u16(0),...u16(0),...u16(0),...u32(0),...u32(offset),...nb]);
+    centrals.push(central);offset+=local.length;
+  }
+  const centralSize=centrals.reduce((n,x)=>n+x.length,0),end=new Uint8Array([...u32(0x06054b50),...u16(0),...u16(0),...u16(files.length),...u16(files.length),...u32(centralSize),...u32(offset),...u16(0)]);
+  return new Blob([...locals,...centrals,end],{type:'application/zip'});
+}
+async function diagnosticReadDb(dbName,metadataOnly=false){
+  if(!('indexedDB' in window))return {unavailable:true};
+  const db=await new Promise((resolve,reject)=>{const req=indexedDB.open(dbName);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error||Error('Cannot open '+dbName));req.onupgradeneeded=()=>{req.transaction.abort();reject(Error('Database does not exist: '+dbName));};});
+  try{
+    const result={version:db.version,stores:{}};
+    for(const storeName of Array.from(db.objectStoreNames)){
+      result.stores[storeName]=await new Promise((resolve,reject)=>{
+        const tx=db.transaction(storeName,'readonly'),os=tx.objectStore(storeName),keys=os.getAllKeys();
+        if(metadataOnly){keys.onsuccess=()=>resolve({recordCount:keys.result.length,keys:diagnosticSafe(keys.result.slice(0,100))});keys.onerror=()=>reject(keys.error||Error('Read failed: '+storeName));return;}
+        const req=os.getAll();let vals,ks;req.onsuccess=()=>{vals=req.result;if(ks!==undefined)resolve({keys:diagnosticSafe(ks),records:diagnosticSafe(vals)});};
+        keys.onsuccess=()=>{ks=keys.result;if(vals!==undefined)resolve({keys:diagnosticSafe(ks),records:diagnosticSafe(vals)});};
+        req.onerror=keys.onerror=()=>reject(req.error||keys.error||Error('Read failed: '+storeName));
+      });
+    }
+    return result;
+  }finally{db.close();}
+}
+async function exportDiagnostic(){
+  const button=$('#exportDiagnostic'),status=$('#diagnosticStatus');
+  if(button.disabled)return;button.disabled=true;status.textContent='Collecting local data…';
+  try{
+    await Promise.all(ids().map(id=>flushCharacterData(id)));
+    const safeChars=diagnosticSafe(chars())||{};
+    const payload={exportType:'EVE Ledger diagnostic export',schemaVersion:1,createdAt:new Date().toISOString(),
+      app:{url:location.href,userAgent:navigator.userAgent,language:navigator.language,online:navigator.onLine},
+      characters:safeChars,characterData:Object.fromEntries(ids().map(id=>[id,diagnosticSafe(data(id))])),
+      settings:{cfg:diagnosticSafe(cfg()),names:diagnosticSafe(names()),plans:diagnosticSafe(store.get('plans',[])),prices:diagnosticSafe(priceMap()),plannerSettings:diagnosticSafe(store.get('plannerSettings',null)),plannerQuotes:diagnosticSafe(store.get('plannerQuotes',{})),facilityPresets:diagnosticSafe(store.get('facilityPresets',[])),productionQueue:diagnosticSafe(store.get('productionQueue',[]))},
+      localStorage:{},diagnostics:{characterCount:ids().length,characterIds:ids(),characterRecordCounts:{},syncAt:Object.fromEntries(ids().map(id=>[id,data(id).syncAt||null])),databases:{}}};
+    for(const id of ids()){const d=data(id);payload.diagnostics.characterRecordCounts[id]=Object.fromEntries(Object.entries(d).filter(([,v])=>Array.isArray(v)).map(([k,v])=>[k,v.length]));}
+    for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k&&(/^(el:|eveBpListV2$|eveFacOverrides$)/.test(k))&&!/(token|secret|auth|verifier)/i.test(k)){try{const raw=localStorage.getItem(k);payload.localStorage[k]=diagnosticSafe(JSON.parse(raw));}catch{payload.localStorage[k]='[non-JSON value omitted]';}}}
+    status.textContent='Reading browser databases…';
+    for(const dbName of ['eve-ledger-character-data','eve-ledger-sde-cache','eve-contract-finder-v2']){
+      try{payload.diagnostics.databases[dbName]=await diagnosticReadDb(dbName,dbName==='eve-ledger-sde-cache');}
+      catch(e){payload.diagnostics.databases[dbName]={status:'unavailable or not created',reason:String(e.message||e)};}
+    }
+    const files={'manifest.json':{...payload.diagnostics,exportType:payload.exportType,schemaVersion:payload.schemaVersion,createdAt:payload.createdAt,privacy:'OAuth tokens and credentials excluded'},
+      'diagnostic-report.json':payload};
+    status.textContent='Building ZIP…';
+    const blob=diagnosticZip(files),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='eve-ledger-diagnostic-'+new Date().toISOString().replace(/[:.]/g,'-')+'.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    status.textContent='Export created. Check your Downloads folder. No ESI requests were made.';
+    showMsg('Diagnostic ZIP downloaded. It excludes OAuth tokens and does not contact ESI.','good');
+  }catch(e){console.error('Diagnostic export failed',e);status.textContent='Export failed: '+(e.message||e);showMsg('Diagnostic export failed: '+(e.message||e),'bad');}
+  finally{button.disabled=false;}
+}
+
 function exportData(){if(!confirm('This full backup contains EVE OAuth access and refresh tokens. Keep it private and never upload or send it to anyone. Continue?'))return;let payload={version:2,chars:chars(),data:Object.fromEntries(ids().map(id=>[id,data(id)])),cfg:cfg(),names:names(),plans:store.get('plans',[]),prices:priceMap(),plannerSettings:store.get('plannerSettings',null),plannerQuotes:store.get('plannerQuotes',{}),facilityPresets:store.get('facilityPresets',[]),productionQueue:store.get('productionQueue',[])};let blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='eve-ledger-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 async function importData(file){let p=JSON.parse(await file.text());if(!p.chars||!p.data)throw Error('Backup format not recognized');store.set('chars',p.chars);Object.entries(p.data).forEach(([id,d])=>store.set('data:'+id,d));const persisted=await Promise.all(Object.keys(p.data).map(id=>flushCharacterData(id)));if(persisted.some(ok=>!ok))throw Error('Some character data could not be saved. Free browser storage and try again.');if(p.cfg)store.set('cfg',p.cfg);if(p.names)store.set('names',p.names);if(p.plans)store.set('plans',p.plans);if(p.prices)store.set('prices',p.prices);if(p.plannerSettings)store.set('plannerSettings',p.plannerSettings);if(p.plannerQuotes)store.set('plannerQuotes',p.plannerQuotes);if(p.facilityPresets)store.set('facilityPresets',p.facilityPresets);if(p.productionQueue)store.set('productionQueue',p.productionQueue);loadPlannerSettings();populateSelect();render();showMsg('Backup imported.','good')}
 $('#nav').addEventListener('click',e=>{let b=e.target.closest('[data-page]');if(b)page(b.dataset.page)});
@@ -1043,7 +1115,7 @@ $('#loadSDE').onclick=()=>loadSDE(true);window.addEventListener('eve-contracts-r
 $('#savedPlans').addEventListener('click',e=>{let l=e.target.closest('.loadPlan'),d=e.target.closest('.delPlan'),plans=store.get('plans',[]);if(l)loadPlan(plans[+l.dataset.i]);if(d){plans.splice(+d.dataset.i,1);store.set('plans',plans);renderSavedPlans()}});
 $('#settingsChars').addEventListener('click',e=>{let b=e.target.closest('.removeChar');if(b)removeCharacter(b.dataset.id)});
 $('#saveSettings').onclick=()=>{store.set('cfg',{tax:+$('#cfgTax').value||0,broker:+$('#cfgBroker').value||0});renderTrading();showMsg('Settings saved.','good')};
-$('#exportData').onclick=exportData;$('#importData').onchange=async e=>{try{await importData(e.target.files[0])}catch(x){showMsg(x.message,'bad')}};
+$('#exportData').onclick=exportData;$('#exportDiagnostic').onclick=exportDiagnostic;$('#importData').onchange=async e=>{try{await importData(e.target.files[0])}catch(x){showMsg(x.message,'bad')}};
 $('#clearData').onclick=async()=>{if(!confirm('Delete all EVE Ledger data and cached character/contract/SDE data from this browser? This cannot be undone.'))return;for(let i=localStorage.length-1;i>=0;i--){let k=localStorage.key(i);if(k&&(k.startsWith('el:')||k.startsWith('eveBz2Rate:')||['eveBpListV2','eveFacOverrides'].includes(k)))localStorage.removeItem(k)}try{if(characterDataDB){characterDataDB.close();characterDataDB=null}if(window.indexedDB)await Promise.all(['eve-ledger-character-data','eve-ledger-sde-cache','eve-contract-finder-v2'].map(name=>new Promise(resolve=>{try{const req=indexedDB.deleteDatabase(name);req.onsuccess=req.onerror=req.onblocked=()=>resolve()}catch(e){resolve()}})))}finally{location.reload()}};
 async function init(){loadPlannerSettings();navDraw();await hydrateCharacterData();populateSelect();render();handleOAuth()}
 

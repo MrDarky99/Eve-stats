@@ -25,6 +25,27 @@ h1{font-size:25px;margin:0 0 4px}h2{font-size:17px;margin:22px 0 10px}h3{font-si
 @media(max-width:420px){.top-actions{grid-template-columns:1fr 1fr}.top-actions select{grid-column:1/-1}.cards{grid-template-columns:1fr 1fr}.formgrid{grid-template-columns:1fr}.metric{font-size:17px}.navbtn{font-size:12px}}
 button:focus-visible,input:focus-visible,select:focus-visible{outline-offset:2px}
 .card{min-width:0}
+
+/* Professional responsive chart system: touch-first, readable axes and real values */
+.chart-mount{width:100%;min-width:0}
+.chart-card{margin:10px 0;background:linear-gradient(155deg,#172331 0%,#111923 100%);border:1px solid #2a3b4d;border-radius:16px;padding:clamp(12px,2vw,20px);box-shadow:0 12px 30px #0002;min-width:0;overflow:hidden}
+.chart-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+.chart-title{font-size:14px;font-weight:750;color:#e8edf2;letter-spacing:.01em}
+.chart-subtitle{font-size:11px;color:#91a0b0;margin-top:3px;line-height:1.45}
+.chart-latest{font-size:12px;font-weight:750;color:#f0c66f;background:#2b281f;border:1px solid #51452b;border-radius:9px;padding:6px 9px;white-space:nowrap}
+.chart-canvas{display:block;width:100%;height:auto;min-height:205px;overflow:visible}
+.chart-grid{stroke:#2b3a49;stroke-width:1;stroke-dasharray:3 5}
+.chart-axis{fill:#91a0b0;font-size:12px;font-variant-numeric:tabular-nums}
+.chart-axis-strong{fill:#c0cad4;font-weight:650}
+.chart-line{fill:none;stroke:#e5b85c;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.chart-point{fill:#f4c96e;stroke:#172331;stroke-width:2}
+.chart-zero{stroke:#758496;stroke-width:1.2;stroke-dasharray:5 4}
+.chart-legend{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:8px;color:#aab7c5;font-size:11px}
+.chart-legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;background:#e5b85c}
+.chart-foot{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;border-top:1px solid #293747;margin-top:8px;padding-top:8px;color:#8191a2;font-size:10px}
+.chart-empty{padding:24px 14px;text-align:center;border:1px dashed #35485b;border-radius:12px;color:#91a0b0;background:#111923}
+@media(min-width:900px){.chart-canvas{min-height:280px}.chart-title{font-size:15px}}
+@media(max-width:600px){.chart-card{padding:11px;margin:9px 0;border-radius:13px}.chart-head{gap:7px}.chart-title{font-size:13px}.chart-latest{font-size:11px;padding:5px 7px}.chart-canvas{min-height:190px}.chart-axis{font-size:11px}.chart-foot{font-size:10px}}
 </style>
 <style>
 #contractBlueprintFinder .cf-intro{margin:4px 0 12px}#contractBlueprintFinder .cf-panel{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:12px;margin:10px 0}
@@ -77,7 +98,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline-offset:2px
 <header><div class="brand">EVE <span>LEDGER</span></div><div class="top-actions"><select id="charSelect" aria-label="Character selection"><option value="all">All characters</option></select><span id="charCount" class="pill" aria-live="polite">0 characters</span><button class="secondary" id="syncAll">Sync all</button><button id="addChar" title="Authorize another EVE character; existing characters are kept">+ Add character</button></div></header>
 <div class="shell"><nav id="nav"></nav><main>
 <div id="status" class="notice" style="display:none"></div><div id="syncProgress" style="display:none"><div class="tiny" id="progressText"></div><div class="progress"><div id="progressBar"></div></div></div>
-<section class="section active" id="overview"><div class="between"><div><h1>Overview</h1><div class="muted">Your EVE economy at a glance</div></div><span class="pill" id="lastSync">No data yet</span></div><div id="overviewCards" class="cards" style="margin-top:14px"></div><h2>Wealth history</h2><canvas id="wealthChart" class="chart"></canvas><h2>Characters</h2><div id="characterTable"></div><h2>Data health</h2><div id="health"></div></section>
+<section class="section active" id="overview"><div class="between"><div><h1>Overview</h1><div class="muted">Your EVE economy at a glance</div></div><span class="pill" id="lastSync">No data yet</span></div><div id="overviewCards" class="cards" style="margin-top:14px"></div><h2>Wealth history</h2><div id="wealthChart" class="chart-mount"></div><h2>Characters</h2><div id="characterTable"></div><h2>Data health</h2><div id="health"></div></section>
 <section class="section" id="finance"><h1>Finance</h1><div class="muted">Wallet journal totals are actual recorded journal amounts; incomplete syncs are marked.</div><div class="tabs"><button class="secondary range" data-range="7">7 days</button><button class="secondary range" data-range="30">30 days</button><button class="secondary range" data-range="90">90 days</button><button class="secondary range" data-range="365">1 year</button></div><div id="financeCards" class="cards"></div><div id="financeChart"></div><h2>Income by category</h2><div id="incomeTable"></div><h2>Fees and taxes</h2><div id="taxTable"></div></section>
 <section class="section" id="trading"><h1>Trading</h1><div class="muted">FIFO realized performance from fetched transactions. Estimates and unmatched quantities are explicitly separated.</div><div id="tradeCards" class="cards" style="margin-top:14px"></div><h2>Item performance</h2><div id="tradeTable"></div><h2>Open orders</h2><div id="orderTable"></div></section>
 <section class="section" id="hypernet"><h1>HyperNet</h1><div class="muted">HyperNet accounting and evidence reconciliation. Cash flows, node investment, HyperCore cost and retained/lost ship value are shown separately; inferred outcomes are labelled.</div><div id="hyperNotice"></div><div id="hyperRange" class="card" style="margin:12px 0"></div><div id="hyperCards" class="cards"></div><div id="hyperCharts"></div><div id="hyperCfg" class="tabs"></div><h2>What to list next</h2><div id="hyperRec"></div><h2>What to buy (from the market)</h2><div id="hyperBuyBar"></div><div id="hyperBuy"></div><h2>Raffles and economic result</h2><div id="hyperRaffles"></div><h2>Evidence and reconciliation</h2><div id="hyperEvidence"></div><h2>Profit per ship</h2><div id="hyperStats"></div><h2>Ships that left or arrived</h2><div id="hyperShips"></div><h2>HyperNet items in assets</h2><div id="hyperAssets"></div><h2>Raw flux journal rows</h2><div id="hyperRaw"></div></section>
@@ -364,31 +385,62 @@ function fifo(){const combined={};for(const charId of charIds()){const tx=Object
 function names(){return store.get('names',{})}
 function card(label,value,sub=''){return `<div class="card"><div class="muted">${label}</div><div class="metric">${value}</div>${sub?`<div class="tiny">${sub}</div>`:''}</div>`}
 function table(headers,rows){if(!rows.length)return '<div class="empty">No data available yet. Sync a character to populate this section.</div>';return `<div class="tablewrap"><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>'<tr>'+r.map(v=>`<td>${v}</td>`).join('')+'</tr>').join('')}</tbody></table></div>`}
-function historySeries(){let per=charIds().map(id=>data(id).history||[]),dayKey=ts=>{const d=new Date(ts);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')},dates=[...new Set(per.flat().map(p=>dayKey(p[0])))].sort();return dates.map(date=>per.reduce((sum,h)=>{let p=null;for(const x of h)if(dayKey(x[0])===date&&(!p||x[0]>p[0]))p=x;return sum+(p?p[1]:0)},0))}
-function drawChart(){let cv=$('#wealthChart'),ctx=cv.getContext('2d'),w=cv.clientWidth,h=cv.clientHeight;cv.width=w*devicePixelRatio;cv.height=h*devicePixelRatio;ctx.scale(devicePixelRatio,devicePixelRatio);ctx.clearRect(0,0,w,h);let vals=historySeries();if(vals.length<2){ctx.fillStyle='#91a0b0';ctx.font='13px system-ui';ctx.fillText('Sync on different days to build a wealth history chart.',14,28);return}let lo=Math.min(...vals),hi=Math.max(...vals);ctx.strokeStyle='#d6a64a';ctx.lineWidth=2;ctx.beginPath();vals.forEach((v,i)=>{let x=12+i*(w-24)/(vals.length-1),y=h-15-(v-lo)/((hi-lo)||1)*(h-35);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke()}
+function historySeries(){
+ const histories=charIds().map(id=>(data(id).history||[]).filter(p=>Number.isFinite(+p[0])&&Number.isFinite(+p[1])).slice().sort((a,b)=>a[0]-b[0]));
+ const days=[...new Set(histories.flat().map(p=>{const d=new Date(p[0]);d.setHours(0,0,0,0);return d.getTime()}))].sort((a,b)=>a-b);
+ return days.map(day=>{const endDate=new Date(day);endDate.setDate(endDate.getDate()+1);const end=endDate.getTime()-1;let total=0,covered=0;histories.forEach(h=>{let lo=0,hi=h.length-1,best=-1;while(lo<=hi){const mid=(lo+hi)>>1;if(h[mid][0]<=end){best=mid;lo=mid+1}else hi=mid-1}if(best>=0){total+=Number(h[best][1])||0;covered++}});return [day,total,covered]});
+}
+function drawChart(){
+ const el=$('#wealthChart');if(!el)return;const pts=historySeries();
+ el.innerHTML=svgChart(pts,{title:'Estimated total wealth',subtitle:'Daily snapshots · sums each character’s latest available snapshot. Character coverage can vary by date.',valueLabel:'Estimated wealth'});
+}
 function renderOverview(){let ds=charIds().map(data),wallet=ds.reduce((s,d)=>s+(d.wallet||0),0),asset=ds.reduce((s,d)=>s+(d.av||0),0),sell=ds.reduce((s,d)=>s+(d.orders||[]).filter(o=>!o[3]).reduce((a,o)=>a+o[1]*o[2],0),0),escrowTotal=ds.reduce((s,d)=>s+(d.orders||[]).reduce((a,o)=>a+o[5],0),0),nw=wallet+asset+sell+escrowTotal;let income=journals().filter(x=>x[0]>Date.now()-30*DAY&&x[2]>0&&!['market_transaction','player_trading','market_escrow'].includes(x[1])).reduce((s,x)=>s+x[2],0);$('#overviewCards').innerHTML=[card('Estimated total wealth',fmtMoney(nw),'Wallet + estimated assets + listed sell orders + escrow'),card('Wallet ISK',fmtMoney(wallet)),card('Estimated assets',fmtMoney(asset)),card('Sell orders + escrow',fmtMoney(sell+escrowTotal)),card('Recorded non-market inflows · 30d',fmtMoney(income),'Journal totals; classification is approximate'),card('Characters connected',ids().length)].join('');$('#characterTable').innerHTML=table(['Character','Wallet','Assets (est.)','Sell orders','Last sync','Status'],charIds().map(id=>{let d=data(id);return [esc(name(id)),fmtMoney(d.wallet||0),fmtMoney(d.av||0),fmtMoney((d.orders||[]).filter(o=>!o[3]).reduce((s,o)=>s+o[1]*o[2],0)),d.syncAt?new Date(d.syncAt).toLocaleString():'–',Object.values(d.status||{}).some(x=>x.state==='failed'||x.state==='partial')?'Partial':'–']}));$('#health').innerHTML=table(['Character','Section','State','Updated / error'],charIds().flatMap(id=>Object.entries(data(id).status||{}).map(([k,v])=>[esc(name(id)),k,v.state,new Date(v.at||0).toLocaleString()+(v.error?' · '+esc(v.error):'')])));let last=Math.max(...charIds().map(id=>latest(id)),0);$('#lastSync').textContent=last?new Date(last).toLocaleString():'No data yet';drawChart()}
 function renderFinance(){let J=journals(),cut=Date.now()-range*DAY,rows=J.filter(x=>x[0]>=cut),inflow=rows.filter(x=>x[2]>0).reduce((s,x)=>s+x[2],0),out=rows.filter(x=>x[2]<0).reduce((s,x)=>s-x[2],0),net=inflow-out;$('#financeCards').innerHTML=[card('Recorded inflows',fmtMoney(inflow)),card('Recorded outflows',fmtMoney(out)),card('Net journal flow',fmtMoney(net)),card('Window',range+' days')].join('');let cats={};rows.forEach(x=>cats[x[1]]=(cats[x[1]]||0)+x[2]);$('#incomeTable').innerHTML=table(['Journal category','Net ISK'],Object.entries(cats).sort((a,b)=>b[1]-a[1]).map(([k,v])=>[esc(k),fmtMoney(v)]));let tax=TAX_TYPES.map(t=>[t,fmtMoney(rows.filter(x=>x[1]===t).reduce((s,x)=>s-x[2],0))]);$('#taxTable').innerHTML=table(['Fee / tax type','Recorded cost'],tax)}
 function renderTrading(){let L=fifo(),matched=L.filter(x=>x.sold>0),profit=matched.reduce((s,x)=>s+x.profit,0),cost=matched.reduce((s,x)=>s+x.cost,0),stock=L.reduce((s,x)=>s+x.stock,0),unmatched=L.reduce((s,x)=>s+x.unmatched,0);$('#tradeCards').innerHTML=[card('Estimated realized profit',fmtMoney(profit),`FIFO matched separately per character · fees estimated at settings rates`),card('Return on cost',cost?pct(profit/cost):'–'),card('Unmatched sell quantity',fmt(unmatched),'Sales with no matched recorded buy lot'),card('Remaining buy-lot cost',fmtMoney(stock),'Cost basis estimate; does not reconcile transfers/consumption')].join('');$('#tradeTable').innerHTML=table(['Item','Sold qty','Matched cost','Net revenue','Profit (est.)','Margin','Unmatched qty'],L.sort((a,b)=>b.profit-a.profit).slice(0,100).map(i=>[esc(names()[i.id]||i.id),fmt(i.sold),fmtMoney(i.cost),fmtMoney(i.rev),fmtMoney(i.profit),pct(i.margin),fmt(i.unmatched)]));$('#orderTable').innerHTML=table(['Item','Type','Price','Remaining','Location','Escrow'],orders().map(o=>[esc(names()[o[0]]||o[0]),o[3]?'Buy':'Sell',fmtMoney(o[1]),fmt(o[2]),esc(names()[o[4]]||o[4]),fmtMoney(o[5])]))}
+let chartSeq=0;
 function svgChart(pts,o={}){
- const W=640,H=170,L=6,Rr=6,Tp=22,B=18,title=esc(o.title||'');
- if(!pts||pts.length<2)return '<div class="card" style="margin:8px 0"><div class="muted">'+title+'</div><div class="empty">Not enough data yet for a chart.</div></div>';
- const ab=v=>{const a=Math.abs(v);return (v<0?'-':'')+(a>=1e9?(a/1e9).toFixed(2)+'b':a>=1e6?(a/1e6).toFixed(0)+'m':a>=1e3?(a/1e3).toFixed(0)+'k':Math.round(a))};
- const vs=pts.map(q=>q[1]);let mn=Math.min(...vs),mx=Math.max(...vs);if(o.kind==='bar'){mn=Math.min(mn,0);mx=Math.max(mx,0)}if(mn===mx){mn-=1;mx+=1}
- const n=pts.length,t0=pts[0][0],t1=pts[n-1][0],iw=W-L-Rr,y=v=>Tp+(mx-v)/(mx-mn)*(H-Tp-B),x=(q,i)=>o.kind==='bar'?L+(i+.5)/n*iw:L+(t1===t0?0:(q[0]-t0)/(t1-t0))*iw;
- let g='';if(mn<0&&mx>0)g+='<line x1="'+L+'" x2="'+(W-Rr)+'" y1="'+y(0).toFixed(1)+'" y2="'+y(0).toFixed(1)+'" stroke="#5b6475" stroke-dasharray="3 3"/>';
- if(o.kind==='bar'){const bw=Math.max(2,Math.min(28,iw/n*.7));pts.forEach((q,i)=>{const y0=y(0),y1=y(q[1]);g+='<rect x="'+(x(q,i)-bw/2).toFixed(1)+'" y="'+Math.min(y0,y1).toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+Math.max(1,Math.abs(y1-y0)).toFixed(1)+'" fill="'+(q[1]>=0?'#3fb68b':'#e0605e')+'"/>'})}
- else g+='<path d="'+pts.map((q,i)=>(i?'L':'M')+x(q,i).toFixed(1)+' '+y(q[1]).toFixed(1)).join('')+'" fill="none" stroke="#d4a85a" stroke-width="2"/>';
- const dt=t=>new Date(t).toISOString().slice(5,10),tx=(px,py,txt,an)=>'<text x="'+px+'" y="'+py+'" fill="#8a93a3" font-size="11"'+(an?' text-anchor="'+an+'"':'')+'>'+txt+'</text>';
- return '<div class="card" style="margin:8px 0"><div class="muted">'+title+'</div><svg viewBox="0 0 '+W+' '+H+'" style="width:100%;height:auto" role="img">'+g+tx(L,Tp-6,'max '+ab(mx))+tx(W-Rr,Tp-6,(o.kind==='bar'?'last ':'latest ')+ab(vs[n-1]),'end')+tx(L,H-B-3,'min '+ab(mn))+tx(L,H-3,dt(t0))+tx(W-Rr,H-3,dt(t1),'end')+'</svg></div>'}
+ const title=esc(o.title||'Account history'),subtitle=esc(o.subtitle||''),kind=o.kind==='bar'?'bar':'line';
+ const clean=(pts||[]).filter(q=>Array.isArray(q)&&Number.isFinite(+q[0])&&Number.isFinite(+q[1])).slice().sort((a,b)=>a[0]-b[0]);
+ if(clean.length<2)return '<div class="chart-card"><div class="chart-title">'+title+'</div><div class="chart-empty">'+(clean.length?'One data point available. Sync again to build a trend.':'Not enough data yet. Sync your character data to populate this chart.')+'</div></div>';
+ const W=920,H=340,L=94,R=20,T=28,B=48,plotW=W-L-R,plotH=H-T-B,n=clean.length,values=clean.map(q=>+q[1]);
+ let min=Math.min(...values),max=Math.max(...values);if(kind==='bar'){min=Math.min(0,min);max=Math.max(0,max)}
+ if(min===max){const pad=Math.max(Math.abs(max)*.08,1);min-=pad;max+=pad}else{const pad=(max-min)*.12;if(kind==='bar'){if(min<0)min-=pad;if(max>0)max+=pad}else{min-=pad;max+=pad}}
+ const y=v=>T+(max-v)/(max-min)*plotH;
+ const x=(q,i)=>kind==='bar'?L+(i+.5)*plotW/n:L+(n===1?0:(+q[0]-clean[0][0])/(clean[n-1][0]-clean[0][0]||1))*plotW;
+ const compact=v=>{const a=Math.abs(v),sign=v<0?'-':'';if(a>=1e12)return sign+(a/1e12).toFixed(2)+'T';if(a>=1e9)return sign+(a/1e9).toFixed(2)+'B';if(a>=1e6)return sign+(a/1e6).toFixed(a>=1e8?0:1)+'M';if(a>=1e3)return sign+(a/1e3).toFixed(a>=1e5?0:1)+'K';return sign+Math.round(a).toLocaleString()};
+ const full=v=>Math.round(v).toLocaleString()+' ISK';
+ const date=t=>new Date(t).toLocaleDateString(undefined,{month:'short',day:'numeric',year:(clean[n-1][0]-clean[0][0]>300*DAY?'2-digit':undefined)});
+ const escAttr=v=>String(v).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+ const ticks=5;let grid='';for(let i=0;i<=ticks;i++){const v=max-(max-min)*i/ticks,yy=y(v);grid+='<line class="chart-grid" x1="'+L+'" x2="'+(W-R)+'" y1="'+yy.toFixed(1)+'" y2="'+yy.toFixed(1)+'"/><text class="chart-axis" x="'+(L-12)+'" y="'+(yy+4).toFixed(1)+'" text-anchor="end">'+compact(v)+'</text>'}
+ if(min<0&&max>0)grid+='<line class="chart-zero" x1="'+L+'" x2="'+(W-R)+'" y1="'+y(0).toFixed(1)+'" y2="'+y(0).toFixed(1)+'"/>';
+ let xlabels='';for(let i=0;i<5;i++){const idx=Math.round(i*(n-1)/4),xx=kind==='bar'?L+(idx+.5)*plotW/n:x(clean[idx],idx);xlabels+='<text class="chart-axis" x="'+xx.toFixed(1)+'" y="'+(H-15)+'" text-anchor="'+(i===0?'start':i===4?'end':'middle')+'">'+date(clean[idx][0])+'</text>'}
+ let marks='',path='';
+ if(kind==='bar'){
+  const zero=y(0),bw=Math.max(1.4,Math.min(22,plotW/n*.72));clean.forEach((q,i)=>{const xx=x(q,i),yy=y(q[1]),hh=Math.max(1,Math.abs(zero-yy)),fill=q[1]>=0?'#42c99a':'#e87972';marks+='<rect x="'+(xx-bw/2).toFixed(1)+'" y="'+Math.min(yy,zero).toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+hh.toFixed(1)+'" rx="'+Math.min(3,bw/2)+'" fill="'+fill+'"><title>'+escAttr(date(q[0])+' · '+full(q[1]))+'</title></rect>'});
+ }else{
+  const coords=clean.map((q,i)=>[x(q,i),y(q[1])]);path=coords.map((p,i)=>(i?'L':'M')+p[0].toFixed(1)+' '+p[1].toFixed(1)).join(' ');
+  const gid='chartGradient'+(++chartSeq),area=path+' L '+coords[coords.length-1][0].toFixed(1)+' '+y(min).toFixed(1)+' L '+coords[0][0].toFixed(1)+' '+y(min).toFixed(1)+' Z';
+  marks='<defs><linearGradient id="'+gid+'" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#e5b85c" stop-opacity=".27"/><stop offset="100%" stop-color="#e5b85c" stop-opacity=".015"/></linearGradient></defs><path d="'+area+'" fill="url(#'+gid+')"/><path class="chart-line" d="'+path+'"/>';
+  const stride=Math.max(1,Math.ceil(n/70));clean.forEach((q,i)=>{if(i%stride===0||i===n-1){const xx=x(q,i),yy=y(q[1]);marks+='<circle class="chart-point" cx="'+xx.toFixed(1)+'" cy="'+yy.toFixed(1)+'" r="'+(n<35?4.2:2.8)+'"><title>'+escAttr(date(q[0])+' · '+full(q[1])+(q[2]!=null?' · '+q[2]+' characters':'') )+'</title></circle>'}});
+ }
+ const latest=values[n-1],first=values[0],delta=latest-first,deltaPct=first?delta/Math.abs(first):null,deltaTxt=(delta>=0?'+':'')+compact(delta)+(deltaPct===null?'':' ('+(deltaPct>=0?'+':'')+(deltaPct*100).toFixed(1)+'%)');
+ const meta=(clean.length.toLocaleString()+' data points · '+date(clean[0][0])+' – '+date(clean[n-1][0]));
+ return '<div class="chart-card"><div class="chart-head"><div><div class="chart-title">'+title+'</div>'+(subtitle?'<div class="chart-subtitle">'+subtitle+'</div>':'')+'</div><div class="chart-latest">Latest '+compact(latest)+' ISK</div></div><svg class="chart-canvas" viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+title+' chart with '+n+' data points"><g>'+grid+'</g>'+marks+'<g>'+xlabels+'</g></svg><div class="chart-legend"><span><i style="background:'+(kind==='bar'?'#42c99a':'#e5b85c')+'"></i>'+(o.valueLabel?esc(o.valueLabel):kind==='bar'?'Daily net ISK':'ISK value')+'</span><span>Change: <b style="color:'+(delta>=0?'#63c7a5':'#e57972')+'">'+deltaTxt+'</b></span></div><div class="chart-foot"><span>'+meta+'</span><span>Hover / tap a point for exact value</span></div></div>';
+}
 function renderFinanceChart(){
- const el=$('#financeChart');if(!el)return;const from=Date.now()-range*DAY;
- const per=charIds().map(id=>Object.values(data(id).jr||{}).sort((a,b)=>a[0]-b[0])).filter(a=>a.length);
- if(!per.length){el.innerHTML='';return}
- const ev=[];per.forEach((rows,ci)=>rows.forEach(x=>ev.push([x[0],ci,x[3]])));ev.sort((a,b)=>a[0]-b[0]);
- const st=per.map(r=>r[0][3]),bal=new Map();ev.forEach(e=>{st[e[1]]=e[2];if(e[0]>=from)bal.set(Math.floor(e[0]/DAY),st.reduce((a,b)=>a+b,0))});
- const flow=new Map();per.forEach(rows=>rows.forEach(x=>{if(x[0]>=from)flow.set(Math.floor(x[0]/DAY),(flow.get(Math.floor(x[0]/DAY))||0)+x[2])}));
- const arr=m=>[...m.entries()].sort((a,b)=>a[0]-b[0]).map(([d,v])=>[d*DAY,v]);
- el.innerHTML=svgChart(arr(bal),{title:'Wallet balance (end of each day, '+range+' days)'})+svgChart(arr(flow),{kind:'bar',title:'Net journal flow per day'});
+ const el=$('#financeChart');if(!el)return;
+ const start=new Date(Date.now()-range*DAY);start.setHours(0,0,0,0);const firstDay=start.getTime(),dayKey=ts=>{const d=new Date(ts);d.setHours(0,0,0,0);return d.getTime()},days=Math.max(1,Math.ceil((Date.now()-firstDay)/DAY)+1);
+ const per=charIds().map(id=>Object.values(data(id).jr||{}).filter(x=>Number.isFinite(+x[0])).sort((a,b)=>a[0]-b[0])).filter(a=>a.length);
+ if(!per.length){el.innerHTML='<div class="chart-empty">No wallet journal data available. Sync a character first.</div>';return}
+ const flow=new Map();per.forEach(rows=>rows.forEach(x=>{if(x[0]>=firstDay){const d=dayKey(x[0]);flow.set(d,(flow.get(d)||0)+(+x[2]||0))}}));
+ const balanceRows=per.map(rows=>{let i=0,last=null;while(i<rows.length&&rows[i][0]<firstDay){last=rows[i];i++}return {rows,i,last}});
+ const bal=[],dailyFlow=[];for(let d=0;d<days;d++){
+  const dayDate=new Date(firstDay);dayDate.setDate(dayDate.getDate()+d);const day=dayDate.getTime(),nextDate=new Date(dayDate);nextDate.setDate(nextDate.getDate()+1);const end=nextDate.getTime()-1;let total=0,covered=0;
+  balanceRows.forEach(b=>{while(b.i<b.rows.length&&b.rows[b.i][0]<=end){b.last=b.rows[b.i];b.i++}if(b.last){total+=Number(b.last[3])||0;covered++}});
+  if(covered)bal.push([day,total,covered]);dailyFlow.push([day,flow.get(day)||0]);
+ }
+ const chars=charIds().length;
+ el.innerHTML=svgChart(bal,{title:'Wallet balance · daily close',subtitle:'Sum of latest recorded wallet balances per character. Coverage is shown on each point; characters without a prior journal balance are excluded.',valueLabel:'Wallet balance'})+svgChart(dailyFlow,{kind:'bar',title:'Net journal flow · per day',subtitle:'Positive values are net inflows; negative values are net outflows. Missing days are shown as zero.',valueLabel:'Net ISK'});
 }
 const hyTried=new Set();let hyVol=null,hyVolTried=false,hyScanBusy=false;
 // Scans ship prices in the hub order books (Jita only, or all five hubs) and keeps a compact copy for the buy list.
@@ -465,8 +517,8 @@ function renderHyper(){
  const evidence=charIds().reduce((o,id)=>{const d=data(id);o.journal+=Object.values(d.jr||{}).length;o.transactions+=Object.values(d.tx||{}).length;o.assets+=(d.assets||[]).length;o.movements+=(d.shipLog||[]).length;return o},{journal:0,transactions:0,assets:0,movements:0});
  $('#hyperEvidence').innerHTML=table(['Evidence source','Total records','What this page can verify'],[['Wallet journals',evidence.journal,'Flux events and journal reference/context fields'],['Wallet transactions',evidence.transactions,'Cached item/date/quantity/price/buy-sell/location data'],['Current assets',evidence.assets,'Current inventory snapshots'],['Asset movements',evidence.movements,'Changes observed between successful asset syncs']])+ '<div class="notice warn">Limitations: asset movements are only observed between syncs; an item disappearing is not proof of a HyperNet listing. Transaction records currently omit journal_ref_id, so transaction-to-journal matching cannot be exact. Some raffle outcomes are inferred, not confirmed.</div>'
  // ---- charts
- {const by=new Map();let run=0;R.forEach(x=>{run+=x.amt;by.set(Math.floor(x.t/DAY),run)});
-  $('#hyperCharts').innerHTML=svgChart([...by.entries()].sort((a,b)=>a[0]-b[0]).map(([d,v])=>[d*DAY,v]),{title:'Cumulative HyperNet ISK flow (nodes, payouts, tax, refunds)'})+svgChart(RP.slice().sort((a,b)=>a[0]-b[0]),{kind:'bar',title:'Profit per raffle (ships and HyperCores counted)'})}
+ {const by=new Map();let run=0;const sorted=R.slice().sort((a,b)=>a.t-b.t);sorted.forEach(x=>{run+=x.amt;by.set(Math.floor(x.t/DAY),run)});
+  $('#hyperCharts').innerHTML=svgChart([...by.entries()].sort((a,b)=>a[0]-b[0]).map(([d,v])=>[d*DAY,v]),{title:'Cumulative HyperNet cash flow',subtitle:'Recorded node purchases, payouts, taxes and refunds. Excludes estimated ship value and HyperCore cost.',valueLabel:'Cumulative cash flow'})+svgChart(RP.slice().sort((a,b)=>a[0]-b[0]),{kind:'bar',title:'Estimated economic result · per raffle',subtitle:'Includes inferred ship impact and estimated HyperCore cost. Outcomes are not all confirmed.',valueLabel:'Estimated result'})}
  // ---- config, per-ship stats, recommendations
  const inp=(k,l,v,mx=100)=>'<label class="muted">'+l+' <input type="number" data-hy="'+k+'" value="'+v+'" step="1" min="0" max="'+mx+'" style="width:70px"></label> ';
  const scan=store.get('hyScan',null),scanMap=new Map((scan?scan.rows:[]).map(r=>[String(r[0]),r])),estOf=id=>{const r=scanMap.get(String(id));if(!r)return 0;const e=r[5]||[0,0];return HCfg.es===2?(r[2]||0):(HCfg.es===1?e[1]:e[0])||r[2]||0};
